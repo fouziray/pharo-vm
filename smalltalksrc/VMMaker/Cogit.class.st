@@ -248,6 +248,17 @@ Class {
 		'picEndOfCodeLabel',
 		'picEndOfCodeOffset',
 		'picPrototype',
+		'picStubsOffset',
+		'picStubSize',
+		'picStubLiteralEndOffset',
+		'picStubJumpEndOffset',
+		'picFirstStubLabel',
+		'picSecondStubLabel',
+		'picFirstStubLiteralLabel',
+		'picFirstStubEndLabel',
+		'picCounterPool',
+		'picCounterPoolBlocks',
+		'picCounterPoolNext',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
 		'lastSendTrampoline'
@@ -494,7 +505,8 @@ Cogit class >> declareCVarsIn: aCCodeGenerator [
 			   stackOverflowCall sendMiss entry noCheckEntry selfSendEntry
 			   dynSuperEntry fullBlockNoContextSwitchEntry
 			   fullBlockEntry picMNUAbort picInterpretAbort endPICCase0
-			   endPICCase1 picEndOfCodeLabel )
+			   endPICCase1 picEndOfCodeLabel picFirstStubLabel picSecondStubLabel
+			   picFirstStubLiteralLabel picFirstStubEndLabel )
 		as: #'AbstractInstruction *'
 		in: aCCodeGenerator.
 	aCCodeGenerator declareVar: #fixups type: #'BytecodeFixup *'.
@@ -4534,16 +4546,26 @@ Cogit >> cogExtendPIC: aPIC CaseNMethod: caseNMethod tag: caseNTag isMNUCase: is
 						ifFalse: "setup a jump to the interpretAbort so we can cog the target method"
 							[target := aPIC asInteger + self picInterpretAbortOffset]].
 
-			"find the end address of the new case"
-			address := self addressOfEndOfCase: aPIC picNumCases +1 inPIC: aPIC.
-			
-			self rewritePICCaseAt: address tag: caseNTag objRef: operand target: target.
+			picCounterPool ~= 0
+				ifTrue: "Order the cases by hit count. They keep counting until the PIC is full."
+					[self
+						rewriteCasesOfPIC: aPIC
+						adding: true
+						tag: caseNTag
+						objRef: operand
+						target: target
+						counting: aPIC picNumCases + 1 < MaxPICCases]
+				ifFalse:
+					["find the end address of the new case"
+					address := self addressOfEndOfCase: aPIC picNumCases +1 inPIC: aPIC.
 
-			"finally, rewrite the jump 3 instr  before firstPICCaseOffset to jump to the beginning of this new case"
-			self rewritePIC: aPIC caseJumpTo: address - picCaseSize. 
+					self rewritePICCaseAt: address tag: caseNTag objRef: operand target: target.
 
-			"update the header flag for the number of cases"
-			aPIC picNumCases: aPIC picNumCases + 1]
+					"finally, rewrite the jump 3 instr  before firstPICCaseOffset to jump to the beginning of this new case"
+					self rewritePIC: aPIC caseJumpTo: address - picCaseSize.
+
+					"update the header flag for the number of cases"
+					aPIC picNumCases: aPIC picNumCases + 1]]
 
 		flushingCacheWith:  [self flushICacheFrom: aPIC asUnsignedInteger to: aPIC asUnsignedInteger + picSize].
 
@@ -4923,6 +4945,7 @@ Cogit >> compactCogCompiledCode [
 	<api>
 
 	self enableCodeZoneWriteDuring: [ 
+		self stopCountingInAllPICs.
 		self assert: self noCogMethodsMaximallyMarked.
 		coInterpreter markActiveMethodsAndReferents.
 		methodZone freeOlderMethodsForCompaction.
@@ -5371,6 +5394,7 @@ Cogit >> compilePolymorphicICPrototype [
 	self MoveCw: methodLabel address R: ClassReg.
 	self JumpLong: (self picMissTrampolineFor: numArgs).	"Will get rewritten to appropriate arity when configuring."
 	picEndOfCodeLabel := self Label.
+	self compilePICCountingStubs.
 	literalsManager dumpLiterals: false.
 	^0
 ]
@@ -5573,7 +5597,7 @@ Cogit >> configurePIC: aPIC Case0: case0CogMethod Case1Method: case1Method tag: 
 
 	<var: #aPIC type: #'CogMethod *'>
 	<var: #case0CogMethod type: #'CogMethod *'>
-	| operand targetEntry caseEndAddress |
+	| operand targetEntry caseEndAddress caseTarget counterBlock |
 	self assert: case1Method notNil.
 
 	"We do not scavenge PICs, hence we cannot cache the MNU method if it is in new space."
@@ -5598,13 +5622,25 @@ Cogit >> configurePIC: aPIC Case0: case0CogMethod Case1Method: case1Method tag: 
 	
 	"update the pic case"
 	caseEndAddress := self addressOfEndOfCase: 2 inPIC: aPIC.
+	caseTarget := (isMNUCase
+		               ifTrue: [ self picAbortAddress: aPIC ]
+		               ifFalse: [ targetEntry ]) asInteger.
+	"Count the hits of this case (see rewriteCasesOfPIC:adding:tag:objRef:target:counting:)"
+	(picCounterPool ~= 0 and: [
+		 (self pic: aPIC containsAddress: caseTarget) not and: [
+			 (counterBlock := self allocatePICCounterBlock) ~= 0 ] ]) ifTrue: [
+		self
+			bindPICStub: 0
+			inPIC: aPIC
+			target: caseTarget
+			counter: counterBlock
+			count: 0.
+		caseTarget := self picStubAddress: 0 inPIC: aPIC ].
 	self
 		rewritePICCaseAt: caseEndAddress
 		tag: case1Tag
 		objRef: operand
-		target: (isMNUCase
-				 ifTrue: [ self picAbortAddress: aPIC ]
-				 ifFalse: [ targetEntry ]) asInteger.
+		target: caseTarget.
 	^ 0
 ]
 
@@ -5636,6 +5672,7 @@ Cogit >> createPICData: aPIC [
 				[class := objectRepresentation classForInlineCacheTag:
 							(backEnd literal32BeforeFollowingAddress: pc - backEnd jumpLongConditionalByteSize).
 				 entryPoint := backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc].
+		entryPoint := self picTargetOf: entryPoint inPIC: aPIC.
 		"Find target from jump.  A jump to the MNU entry-point should collect #doesNotUnderstand:"
 		(aPIC containsAddress: entryPoint)
 			ifTrue:
@@ -7633,7 +7670,8 @@ Cogit >> generatePICPrototype [
 	<var: 'aPIC' type: #'CogMethod *'>
 	"stack allocate the various collections so that they
 	 are effectively garbage collected on return."
-	self allocateOpcodes: MaxPICCases * 9 bytecodes: 0.
+	"9 instructions per case, plus 8 per counting stub (see compilePICCountingStubs)"
+	self allocateOpcodes: MaxPICCases * 9 + (MaxPICCases - 1 * 8) bytecodes: 0.
 	methodLabel address: methodZoneBase; dependent: nil. "for pc-relative MoveCw: aPIC R: ClassReg"
 	self compilePolymorphicICPrototype.
 	self computeMaximumSizes.
@@ -7646,7 +7684,13 @@ Cogit >> generatePICPrototype [
 	firstPICCaseOffset := endPICCase0 address - methodZoneBase.
 	picEndOfCodeOffset := picEndOfCodeLabel address - methodZoneBase.
 	picCaseSize := endPICCase1 address - endPICCase0 address.
-	picEndSize := picSize - (MaxPICCases - 1 * picCaseSize + firstPICCaseOffset).
+	"The counting stubs follow the miss jump, so the end of the case code is picEndOfCodeOffset
+	 (plus the literals, which expectedPICPrototype: subtracts again)."
+	picEndSize := picEndOfCodeOffset + literalsManager endSizeOffset - (MaxPICCases - 1 * picCaseSize + firstPICCaseOffset).
+	picStubsOffset := picFirstStubLabel address - methodZoneBase.
+	picStubSize := picSecondStubLabel address - picFirstStubLabel address.
+	picStubLiteralEndOffset := picFirstStubLiteralLabel address - picFirstStubLabel address.
+	picStubJumpEndOffset := picFirstStubEndLabel address - picFirstStubLabel address.
 	picSize := methodZone roundUpLength: picSize.
 	self assert: picInterpretAbort address = (methodLabel address + self picInterpretAbortOffset).
 	
@@ -8259,6 +8303,7 @@ Cogit >> initializeBackend [
 Cogit >> initializeCodeZoneFrom: startAddress upTo: endAddress [
 
 	<api>
+	| zoneLimit |
 	self initializeBackend.
 
 	self enableCodeZoneWriteDuring: [
@@ -8272,7 +8317,8 @@ Cogit >> initializeCodeZoneFrom: startAddress upTo: endAddress [
 	codeBase := methodZoneBase := startAddress.
 	minValidCallAddress := (codeBase min: coInterpreter interpretAddress)
 		                       min: coInterpreter primitiveFailAddress.
-	methodZone manageFrom: methodZoneBase to: endAddress.
+	zoneLimit := self initializePICCounterPoolBelow: endAddress.
+	methodZone manageFrom: methodZoneBase to: zoneLimit.
 	self enableCodeZoneWriteDuring: [
 		self maybeGenerateCheckFeatures.
 		self maybeGenerateICacheFlush.
@@ -8284,7 +8330,7 @@ Cogit >> initializeCodeZoneFrom: startAddress upTo: endAddress [
 	self computeFullBlockEntryOffsets.
 	self generatePICPrototype.
 	"repeat so that now the methodZone ignores the generated run-time"
-	methodZone manageFrom: methodZoneBase to: endAddress.
+	methodZone manageFrom: methodZoneBase to: zoneLimit.
 	"N.B. this is assumed to be the last thing done in initialization; see Cogit>>initialized"
 	self generateMegamorphicICPrototype
 ]
@@ -9411,12 +9457,14 @@ Cogit >> markAndTraceOrFreePICTarget: entryPoint in: aPIC [
 	"If entryPoint is that of some method, then mark and trace objects in it and free if it is appropriate.
 	 Answer if the method has been freed."
 	<var: #aPIC type: #'CogMethod *'>
-	| targetMethod |
+	| targetMethod realEntryPoint |
 	<var: #targetMethod type: #'CogMethod *'>
 	self assert: (entryPoint > methodZoneBase and: [entryPoint < methodZone freeStart]).
-	(aPIC containsAddress: entryPoint) ifTrue:
+	"A counting stub jumps to the real target"
+	realEntryPoint := self picTargetOf: entryPoint inPIC: aPIC.
+	(aPIC containsAddress: realEntryPoint) ifTrue:
 		[^false].
-	targetMethod := self cCoerceSimple: entryPoint - cmNoCheckEntryOffset to: #'CogMethod *'.
+	targetMethod := self cCoerceSimple: realEntryPoint - cmNoCheckEntryOffset to: #'CogMethod *'.
 	self assert: (targetMethod cmType = CMMethod or: [targetMethod cmType = CMFree]).
 	^self markAndTraceOrFreeCogMethod: targetMethod
 		  firstVisit: targetMethod asUnsignedInteger > aPIC asUnsignedInteger
@@ -10115,7 +10163,7 @@ Cogit >> picCompactAndIsNowEmpty: aPIC [
 	 freed if the first entry is to a free target.  Answer if the PIC is now empty or should be freed."
 	
 	<var: #aPIC type: #'CogMethod *'>
-	| pc entryPoint targetMethod targets tags methods used |
+	| pc entryPoint realEntryPoint targetMethod targets tags methods used |
 	<var: #targetMethod	type: #'CogMethod *'>
 	<var: #tags			declareC: 'int tags[MaxPICCases]'>
 	<var: #targets			declareC: 'sqInt targets[MaxPICCases]'>
@@ -10132,9 +10180,10 @@ Cogit >> picCompactAndIsNowEmpty: aPIC [
 						ifTrue: [backEnd jumpLongTargetBeforeFollowingAddress: pc]
 						ifFalse: [backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc].
 		 valid := true.
+		 realEntryPoint := self picTargetOf: entryPoint inPIC: aPIC.
 		 "Collect all target triples except for triples whose entry-point is a freed method"
-		 (aPIC containsAddress: entryPoint) ifFalse:
-			[targetMethod := self cCoerceSimple: entryPoint - cmNoCheckEntryOffset to: #'CogMethod *'.
+		 (aPIC containsAddress: realEntryPoint) ifFalse:
+			[targetMethod := self cCoerceSimple: realEntryPoint - cmNoCheckEntryOffset to: #'CogMethod *'.
 			 self assert: (targetMethod cmType = CMMethod or: [targetMethod cmType = CMFree]).
 			 targetMethod cmType = CMFree ifTrue:
 				[i = 1 ifTrue: [^true]. "cannot filter out the first entry cuz classTag is at pont of send."
@@ -10196,9 +10245,10 @@ Cogit >> picHasFreedTargets: aPIC [
 	1 to: aPIC picNumCases do:
 		[:i|
 		pc := self addressOfEndOfCase: i inPIC: aPIC.
-		entryPoint := i = 1
+		entryPoint := self picTargetOf: (i = 1
 						ifTrue: [backEnd jumpLongTargetBeforeFollowingAddress: pc]
-						ifFalse: [backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc].
+						ifFalse: [backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc])
+						inPIC: aPIC.
 		"Find target from jump.  Ignore jumps to the interpret and MNU calls within this PIC"
 		(aPIC containsAddress: entryPoint) ifFalse:
 			[targetMethod := self cCoerceSimple: entryPoint - cmNoCheckEntryOffset to: #'CogMethod *'.
@@ -10220,12 +10270,12 @@ Cogit >> picI: aPIC hasTarget: targetMethod [
 	"Since this is a fast test doing simple compares we don't need to care that some
 	cases have nonsense addresses in there. Just zip on through."
 	"First jump is unconditional; subsequent ones are conditional"
-	target = (backEnd jumpLongTargetBeforeFollowingAddress: pc) ifTrue:
+	target = (self picTargetOf: (backEnd jumpLongTargetBeforeFollowingAddress: pc) inPIC: aPIC) ifTrue:
 		[^true].
 	2 to: MaxPICCases do:
 		[:i|
 		pc := pc + picCaseSize.
-		target = (backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc) ifTrue:
+		target = (self picTargetOf: (backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc) inPIC: aPIC) ifTrue:
 			[^true]].
 	^false
 ]
@@ -10980,6 +11030,8 @@ Cogit >> relocateCallsInPIC: aPIC [
 	<var: #targetMethod type: #'CogMethod *'>
 	refDelta := aPIC objectHeader.
 	callDelta := backEnd zoneCallsAreRelative ifTrue: [refDelta] ifFalse: [0].
+	"compactCogCompiledCode stops the counting first: stub jumps are not relocated"
+	self assert: (self picIsCounting: aPIC) not.
 	
 	self assert: (backEnd callTargetFromReturnAddress: aPIC asInteger + missOffset)
 					= (self picAbortTrampolineFor: aPIC cmNumArgs).
@@ -11360,6 +11412,7 @@ Cogit >> setInterpreter: aCoInterpreter [
 	generatorTable := self class generatorTable.
 	processor := ProcessorClass new.
 	simulatedAddresses := Dictionary new.
+	picCounterPool := picCounterPoolBlocks := picCounterPoolNext := 0.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12151,6 +12204,7 @@ Cogit >> varBaseAddress [
 { #category : 'jit - api' }
 Cogit >> voidCogCompiledCode [
 	<api>
+	picCounterPoolNext := 0.
 	methodZone clearCogCompiledCode
 ]
 
@@ -12187,4 +12241,348 @@ Cogit >> zeroOpcodeIndexForNewOpcodes [
 	"Access for the object representations when they need to prepend code to trampolines."
 	opcodeIndex := 0.
 	literalsManager resetLiterals
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> allocatePICCounterBlock [
+	"Answer the address of a free block of MaxPICCases - 1 counters, or 0 if the pool is exhausted
+	 (or there is no pool). Blocks are handed out in order; the pool is reset when no PIC counts any
+	 more (stopCountingInAllPICs, voidCogCompiledCode)."
+
+	picCounterPoolNext >= picCounterPoolBlocks ifTrue: [ ^ 0 ].
+	picCounterPoolNext := picCounterPoolNext + 1.
+	^ picCounterPool + (picCounterPoolNext - 1 * self picCounterBlockSize)
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> bindPICStub: stubIndex inPIC: aPIC target: target counter: counterAddress count: initialCount [
+	"Make the counting stub add one to the word at counterAddress and jump to target.
+	 Code zone writes must be enabled."
+
+	<var: #aPIC type: #'CogMethod *'>
+	| stub |
+	stub := self picStubAddress: stubIndex inPIC: aPIC.
+	backEnd
+		storeLiteral: counterAddress
+		beforeFollowingAddress: stub + picStubLiteralEndOffset.
+	backEnd rewriteJumpLongAt: stub + picStubJumpEndOffset target: target.
+	objectMemory longAt: counterAddress put: initialCount
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> compilePICCountingStubs [
+	"One counting stub per reorderable case (cases 2 to MaxPICCases; the class of case 1 is at the
+	 send site). While a PIC fills, a case to a machine code method jumps to its stub instead of the
+	 method; the stub adds one to the case's counter and jumps to the method. The counters are
+	 outside the code zone (it is not writable while machine code runs on some platforms), in the
+	 counter pool. TempReg and ClassReg are dead after a PIC hit: the hit enters the target at its
+	 no-check entry. The literal (counter address) and the jump are rewritten for each PIC; see
+	 bindPICStub:inPIC:target:counter:count:."
+
+	<inline: true>
+	0 to: MaxPICCases - 2 do: [ :stubIndex |
+		| stubLabel |
+		stubLabel := self Label.
+		stubIndex = 0 ifTrue: [ picFirstStubLabel := stubLabel ].
+		stubIndex = 1 ifTrue: [ picSecondStubLabel := stubLabel ].
+		self MoveUniqueCw: 16rC0C0A000 + stubIndex R: ClassReg.
+		stubIndex = 0 ifTrue: [ picFirstStubLiteralLabel := self Label ].
+		self MoveMw: 0 r: ClassReg R: TempReg.
+		self AddCq: 1 R: TempReg.
+		self MoveR: TempReg Mw: 0 r: ClassReg.
+		self JumpLong: (self picMissTrampolineFor: 0).
+		stubIndex = 0 ifTrue: [ picFirstStubEndLabel := self Label ] ]
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> initializePICCounterPoolAt: address blocks: numberOfBlocks [
+	"Use numberOfBlocks counter blocks at address (writable by machine code) to order PIC cases
+	 by frequency. With no pool (0 blocks) PICs keep the original order: newest case first."
+
+	<api>
+	picCounterPool := address.
+	picCounterPoolBlocks := address = 0
+		                        ifTrue: [ 0 ]
+		                        ifFalse: [ numberOfBlocks ].
+	picCounterPoolNext := 0
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> initializePICCounterPoolBelow: endAddress [
+	"Allocate the PIC counter pool and answer the end of the method zone. In C the pool is on the
+	 heap (the code zone may not be writable from machine code); in simulation it is taken from the
+	 end of the code zone."
+
+	| bytes pool limit |
+	bytes := self picCounterPoolDefaultBlocks * self picCounterBlockSize.
+	self
+		cCode: [
+			pool := self cCoerce: (self cCall: 'calloc' withArguments: { bytes. 1 }) to: #sqInt.
+			limit := endAddress ]
+		inSmalltalk: [
+			pool := endAddress - bytes.
+			limit := pool ].
+	self
+		initializePICCounterPoolAt: pool
+		blocks: self picCounterPoolDefaultBlocks.
+	^ limit
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> pic: aPIC containsAddress: address [
+	"Like CogMethod>>containsAddress:, but valid before the PIC header is filled in"
+
+	<inline: true>
+	<var: #aPIC type: #'CogMethod *'>
+	^ address asUnsignedInteger >= aPIC asUnsignedInteger and: [
+		  address asUnsignedInteger < (aPIC asUnsignedInteger + picSize) ]
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCaseTargetAt: n inPIC: aPIC [
+	"Answer where case n of aPIC jumps (a counting stub, a method entry or an abort of the PIC)"
+
+	<api>
+	<returnTypeC: #sqInt>
+	<var: #aPIC type: #'CogMethod *'>
+	| pc |
+	pc := self addressOfEndOfCase: n inPIC: aPIC.
+	^ n = 1
+		  ifTrue: [ backEnd jumpLongTargetBeforeFollowingAddress: pc ]
+		  ifFalse: [ backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc ]
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCaseTagAt: n inPIC: aPIC [
+	"Answer the class tag of case n > 1 of aPIC (the tag of case 1 is at the send site)"
+
+	<api>
+	<returnTypeC: #sqInt>
+	<var: #aPIC type: #'CogMethod *'>
+	^ backEnd literal32BeforeFollowingAddress:
+		  (self addressOfEndOfCase: n inPIC: aPIC)
+		  - backEnd jumpLongConditionalByteSize
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCountOfCase: n inPIC: aPIC [
+	"Answer how many times case n of aPIC was hit since it started counting (0 if it does not count)"
+
+	<api>
+	<returnTypeC: #sqInt>
+	<var: #aPIC type: #'CogMethod *'>
+	| stubIndex |
+	n = 1 ifTrue: [ ^ 0 ].
+	stubIndex := self
+		             picStubIndexOf: (self picCaseTargetAt: n inPIC: aPIC)
+		             inPIC: aPIC.
+	stubIndex < 0 ifTrue: [ ^ 0 ].
+	^ objectMemory longAt:
+		  (self picCounterAddressOfStub: stubIndex inPIC: aPIC)
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCounterAddressOfStub: stubIndex inPIC: aPIC [
+
+	<var: #aPIC type: #'CogMethod *'>
+	^ backEnd literalBeforeFollowingAddress:
+		  (self picStubAddress: stubIndex inPIC: aPIC)
+		  + picStubLiteralEndOffset
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCounterBlockOf: aPIC [
+	"Answer the counter block of aPIC if it counts, otherwise a new one (0 if none is left)"
+
+	<var: #aPIC type: #'CogMethod *'>
+	| stubIndex |
+	2 to: aPIC picNumCases do: [ :n |
+		stubIndex := self
+			             picStubIndexOf: (self picCaseTargetAt: n inPIC: aPIC)
+			             inPIC: aPIC.
+		stubIndex >= 0 ifTrue: [
+			^ (self picCounterAddressOfStub: stubIndex inPIC: aPIC)
+			  - (stubIndex * objectMemory wordSize) ] ].
+	^ self allocatePICCounterBlock
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCounterBlockSize [
+
+	<inline: true>
+	^ MaxPICCases - 1 * objectMemory wordSize
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picCounterPoolDefaultBlocks [
+	"Number of PICs that can count at the same time, between two code compactions"
+
+	<inline: true>
+	^ 4096
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picIsCounting: aPIC [
+	"Answer if a case of aPIC jumps through a counting stub"
+
+	<api>
+	<returnTypeC: #sqInt>
+	<var: #aPIC type: #'CogMethod *'>
+	2 to: aPIC picNumCases do: [ :n |
+		(self
+			 picStubIndexOf: (self picCaseTargetAt: n inPIC: aPIC)
+			 inPIC: aPIC) >= 0 ifTrue: [ ^ true ] ].
+	^ false
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picStubAddress: stubIndex inPIC: aPIC [
+
+	<inline: true>
+	<var: #aPIC type: #'CogMethod *'>
+	^ aPIC asInteger + picStubsOffset + (stubIndex * picStubSize)
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picStubIndexOf: entryPoint inPIC: aPIC [
+	"Answer the index of the counting stub of aPIC at entryPoint, or -1 if it is not one"
+
+	<api>
+	<returnTypeC: #sqInt>
+	<var: #aPIC type: #'CogMethod *'>
+	| offset |
+	offset := entryPoint - (aPIC asInteger + picStubsOffset).
+	(offset >= 0 and: [
+		 offset < (MaxPICCases - 1 * picStubSize) and: [
+			 offset \\ picStubSize = 0 ] ]) ifFalse: [ ^ -1 ].
+	^ offset // picStubSize
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> picTargetOf: entryPoint inPIC: aPIC [
+	"Answer where a jump of aPIC to entryPoint ends up: the target of the counting stub at
+	 entryPoint, or entryPoint itself."
+
+	<api>
+	<returnTypeC: #sqInt>
+	<var: #aPIC type: #'CogMethod *'>
+	| stubIndex |
+	stubIndex := self picStubIndexOf: entryPoint inPIC: aPIC.
+	stubIndex < 0 ifTrue: [ ^ entryPoint ].
+	^ backEnd jumpLongTargetBeforeFollowingAddress:
+		  (self picStubAddress: stubIndex inPIC: aPIC) + picStubJumpEndOffset
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef target: newTarget counting: keepCounting [
+	"Rewrite cases 2 to N of aPIC in decreasing order of hit count, adding a new case if addCase
+	 (it starts at 0 hits, so it goes after the cases that were hit). Case 1 stays: its class tag is
+	 at the send site. After case 1, the PIC checks the case at the highest position first, down to
+	 case 2, so the most frequent case goes to the highest position. Ties keep their order.
+	 If keepCounting, the cases to machine code methods jump through counting stubs that keep the
+	 counts; otherwise they jump directly to their targets and the PIC stops counting.
+	 Code zone writes must be enabled; the caller flushes the instruction cache."
+
+	<var: #aPIC type: #'CogMethod *'>
+	<var: #tags declareC: 'sqInt tags[MaxPICCases]'>
+	<var: #objRefs declareC: 'sqInt objRefs[MaxPICCases]'>
+	<var: #targets declareC: 'sqInt targets[MaxPICCases]'>
+	<var: #counts declareC: 'sqInt counts[MaxPICCases]'>
+	| numCases count pc entryPoint stubIndex counterBlock target tags objRefs targets counts |
+	self cCode: [  ] inSmalltalk: [
+		tags := CArrayAccessor on: (Array new: MaxPICCases).
+		objRefs := CArrayAccessor on: (Array new: MaxPICCases).
+		targets := CArrayAccessor on: (Array new: MaxPICCases).
+		counts := CArrayAccessor on: (Array new: MaxPICCases) ].
+	"Find the counter block before rewriting the stubs that refer to it"
+	counterBlock := keepCounting
+		                ifTrue: [ self picCounterBlockOf: aPIC ]
+		                ifFalse: [ 0 ].
+
+	"Read the cases in the order they are checked, with their counts"
+	numCases := aPIC picNumCases.
+	count := 0.
+	numCases to: 2 by: -1 do: [ :n |
+		pc := self addressOfEndOfCase: n inPIC: aPIC.
+		entryPoint := backEnd jumpLongConditionalTargetBeforeFollowingAddress: pc.
+		stubIndex := self picStubIndexOf: entryPoint inPIC: aPIC.
+		tags at: count put: (backEnd literal32BeforeFollowingAddress:
+				 pc - backEnd jumpLongConditionalByteSize).
+		objRefs at: count put: (backEnd literalBeforeFollowingAddress:
+				 pc - backEnd jumpLongConditionalByteSize
+				 - backEnd cmpC32RTempByteSize).
+		targets at: count put: (self picTargetOf: entryPoint inPIC: aPIC).
+		counts at: count put: (stubIndex < 0
+				 ifTrue: [ 0 ]
+				 ifFalse: [
+					 objectMemory longAt:
+						 (self picCounterAddressOfStub: stubIndex inPIC: aPIC) ]).
+		count := count + 1 ].
+	addCase ifTrue: [
+		tags at: count put: newTag.
+		objRefs at: count put: newObjRef.
+		targets at: count put: newTarget.
+		counts at: count put: 0.
+		count := count + 1 ].
+
+	"Stable insertion sort, most hits first"
+	1 to: count - 1 do: [ :i |
+		| j swap |
+		j := i.
+		[ j > 0 and: [ (counts at: j - 1) < (counts at: j) ] ] whileTrue: [
+			swap := counts at: j. counts at: j put: (counts at: j - 1). counts at: j - 1 put: swap.
+			swap := tags at: j. tags at: j put: (tags at: j - 1). tags at: j - 1 put: swap.
+			swap := objRefs at: j. objRefs at: j put: (objRefs at: j - 1). objRefs at: j - 1 put: swap.
+			swap := targets at: j. targets at: j put: (targets at: j - 1). targets at: j - 1 put: swap.
+			j := j - 1 ] ].
+
+	"Write them back: rank i goes to position count + 1 - i"
+	0 to: count - 1 do: [ :i |
+		target := targets at: i.
+		(counterBlock ~= 0 and: [ (self pic: aPIC containsAddress: target) not ]) ifTrue: [
+			self
+				bindPICStub: i
+				inPIC: aPIC
+				target: target
+				counter: counterBlock + (i * objectMemory wordSize)
+				count: (counts at: i).
+			target := self picStubAddress: i inPIC: aPIC ].
+		self
+			rewritePICCaseAt: (self addressOfEndOfCase: count + 1 - i inPIC: aPIC)
+			tag: (tags at: i)
+			objRef: (objRefs at: i)
+			target: target ].
+	aPIC picNumCases: count + 1.
+	count > 0 ifTrue: [
+		self
+			rewritePIC: aPIC
+			caseJumpTo: (self addressOfEndOfCase: count + 1 inPIC: aPIC) - picCaseSize ].
+	^ 0
+]
+
+{ #category : 'in-line cacheing - case ordering' }
+Cogit >> stopCountingInAllPICs [
+	"Order the cases of every counting PIC by their counts and make them jump directly to their
+	 targets; then no stub is in use and the counter pool can be reused. Run before a compaction,
+	 which moves PICs and methods without relocating the stubs. Code zone writes must be enabled."
+
+	<api>
+	<returnTypeC: #sqInt>
+	| cogMethod |
+	<var: #cogMethod type: #'CogMethod *'>
+	picCounterPool = 0 ifTrue: [ ^ 0 ].
+	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
+	[ cogMethod < methodZone limitZony ] whileTrue: [
+		(cogMethod cmType = CMPolymorphicIC and: [ self picIsCounting: cogMethod ])
+			ifTrue: [
+				self
+					rewriteCasesOfPIC: cogMethod
+					adding: false
+					tag: 0
+					objRef: 0
+					target: 0
+					counting: false ].
+		cogMethod := methodZone methodAfter: cogMethod ].
+	picCounterPoolNext := 0.
+	^ 0
 ]

@@ -19,7 +19,12 @@ CoInterpreterPrimitives >> cogWithoutCompacting: aMethodObj numCopied: nCopied [
           cogged := nCopied >= 0
                   ifTrue: [ cogit cogFullBlockMethod: aMethodObj numCopied: nCopied ]
                   ifFalse: [ cogit cog: aMethodObj selector: objectMemory nilObject ].
-          ^ (self methodHasCogMethod: aMethodObj) ifFalse: [  self primitiveFailFor: PrimErrNoCMemory ] ifTrue: [ cogged ]
+          "N.B. answer nil on failure, NOT the result of primitiveFailFor: (that answers the
+           error code itself, 10, which callers then used as a CogMethod pointer -> SIGSEGV)."
+          (self methodHasCogMethod: aMethodObj) ifFalse: [
+          	self primitiveFailFor: PrimErrNoCMemory.
+          	^ nil ].
+          ^ cogged
   
 
 ]
@@ -282,8 +287,16 @@ CoInterpreterPrimitives >> primitiveMethodCacheSetting [
 		ifTrue: [ ^ self primitiveFailFor: PrimErrBadArgument ].
 
 	"Compile source method if needed, fail if did not work"
-	(self cogWithoutCompacting: sourceMethod numCopied: (objectMemory integerValueOf: numCopied)) .
+	(self cogWithoutCompacting: sourceMethod numCopied: (objectMemory integerValueOf: numCopied)) isNil
+		ifTrue: [ ^ nil "primFailCode already set to PrimErrNoCMemory" ].
 
+	"Compile every target method up front, before any side effect (setSelectorOf:, PIC
+	 allocation, linking). The code zone does not move during this primitive (no compaction),
+	 so later cogWithoutCompacting: calls just answer the existing cog methods.
+	 If the zone is full, cog: has called for a compaction; the image may retry later."
+	0 to: (objectMemory stSizeOf: targetMethodArray) - 1 do: [ :i |
+		(self cogWithoutCompacting: (objectMemory fetchPointer: i ofObject: targetMethodArray) numCopied: -1) isNil
+			ifTrue: [ ^ nil "primFailCode already set to PrimErrNoCMemory" ] ].
 
 
 	"we check the messageSelector is set, not nil"
@@ -352,6 +365,12 @@ CoInterpreterPrimitives >> primitiveMethodCacheSetting [
 		       Case1Method: secondCogMethod methodObject
 		       tag: (cogit inlineCacheTagForClass: (objectMemory fetchPointer: 1 ofObject: typesArray) )
 		       isMNUCase: false.
+		"cogPICSelector: answers an error code (InsufficientCodeSpace, YoungSelectorInPIC)
+		 cast to a CogMethod * on failure. Never extend/freeze/link to that."
+		(pic asInteger between: MaxNegativeErrorCode and: -1) ifTrue: [
+			^ self primitiveFailFor: (pic asInteger = InsufficientCodeSpace
+					 ifTrue: [ PrimErrNoCMemory ]
+					 ifFalse: [ PrimErrBadArgument ]) ].
 		2 to: sizeOfTargets - 1 do:[ :i |
 			| targetCogMethod |
 			targetCogMethod := (self cogWithoutCompacting: (objectMemory fetchPointer: i ofObject: targetMethodArray) numCopied: -1).
