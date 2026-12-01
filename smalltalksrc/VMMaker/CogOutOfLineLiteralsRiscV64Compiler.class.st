@@ -6112,7 +6112,10 @@ CogOutOfLineLiteralsRiscV64Compiler >> rewriteInlineCacheAt: callSiteReturnAddre
 CogOutOfLineLiteralsRiscV64Compiler >> rewriteInlineCacheTag: cacheTag at: callSiteReturnAddress [
 	"Rewrite an inline cache with a new tag.  This variant is used by the garbage collector."
 	<inline: true>
-	objectMemory longAt: (self pcRelativeAddressAt: callSiteReturnAddress - 8) put: cacheTag
+	"The tag is loaded before the call (as in rewriteInlineCacheAt:tag:target:)"
+	objectMemory
+		longAt: (self pcRelativeAddressAt: callSiteReturnAddress - self callInstructionByteSize - self loadLiteralByteSize)
+		put: cacheTag
 ]
 
 { #category : 'inline cacheing' }

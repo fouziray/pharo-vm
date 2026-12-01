@@ -3,7 +3,8 @@ Closed PICs that order their cases by hit count (Cogit>>rewriteCasesOfPIC:adding
 
 While a PIC is not full, its cases to machine code methods jump through counting stubs that add one to a counter
 (in the PIC counter pool) before jumping to the method. Each time a case is added, the cases are sorted by count,
-most hit first (case 1 stays first: its class is at the send site). When the PIC is full it stops counting:
+most hit first. Case 1 is counted too; its class is at the send site, so the most hit case takes case 1 only when
+the send site is known (cePICMiss:receiver:, see the tests with a linked send site). When the PIC is full it stops counting:
 cases jump directly to their methods again.
 
 All the tests of the superclass also run here, with counting on.
@@ -14,7 +15,8 @@ Class {
 	#superclass : 'VMSimpleStackBasedCogitPolymorphicPICTest',
 	#instVars : [
 		'receivers',
-		'counterPool'
+		'counterPool',
+		'sendSite'
 	],
 	#pools : [
 		'CogMethodConstants'
@@ -232,12 +234,13 @@ VMPICCaseOrderingTest >> testHitThroughStubReachesMethodAndCounts [
 ]
 
 { #category : 'tests - counting' }
-VMPICCaseOrderingTest >> testHitsOfCase0AreNotCounted [
+VMPICCaseOrderingTest >> testHitsOfCase1AreCounted [
 
 	| pic |
 	pic := self newPIC.
 	self hit: pic case: 0 times: 3.
 
+	self assert: (cogit picCountOfCase: 1 inPIC: pic) equals: 3.
 	self assert: (self countOfCaseWithTag: (picTypeTags at: 1) in: pic) equals: 0
 ]
 
@@ -400,4 +403,206 @@ VMPICCaseOrderingTest >> testFreedTargetIsFoundThroughStub [
 	self deny: (cogit picHasFreedTargets: pic).
 	(cogMethods at: 2) cmType: CMFree.
 	self assert: (cogit picHasFreedTargets: pic)
+]
+
+{ #category : 'helpers - send site' }
+VMPICCaseOrderingTest >> extend: pic withCaseFromSendSite: k [
+	"As cePICMiss:receiver: does: the send site linked to pic is known"
+
+	cogit
+		cogExtendPIC: pic
+		CaseNMethod: (compiledMethods at: k)
+		tag: (picTypeTags at: k)
+		isMNUCase: false
+		sendSite: sendSite
+]
+
+{ #category : 'helpers - send site' }
+VMPICCaseOrderingTest >> linkSendSiteTo: pic [
+	"Compile a send of selector, link it to pic with the class tag of case 0 (as ceSICMiss: does)
+	 and remember the return address of the send in sendSite"
+
+	| sendingMethod |
+	sendTrampolineAddress := self compile: [ cogit RetN: 0 ].
+	cogit ordinarySendTrampolineAt: 0 put: sendTrampolineAddress.
+	self createFramefulCallFrom: callerAddress.
+	cogit byte0: 0.
+	sendingMethod := methodBuilder
+		                 newMethod;
+		                 literals: { selector };
+		                 buildMethod.
+	cogit methodObj: sendingMethod.
+	sendAddress := self compile: [ cogit genSendLiteralSelector0ArgsBytecode ].
+	self pushAddress: (receivers at: 0).
+	self runFrom: sendAddress until: sendTrampolineAddress.
+	sendSite := machineSimulator getReturnAddress.
+	cogit
+		linkSendAt: sendSite
+		in: sendingMethod
+		to: pic
+		offset: cogit entryOffset
+		receiver: (receivers at: 0).
+	self assert: self sendSiteTag equals: (picTypeTags at: 0)
+]
+
+{ #category : 'helpers - send site' }
+VMPICCaseOrderingTest >> send: k times: n [
+	"Run the linked send with receiver k n times; each send must reach the method of case k"
+
+	n timesRepeat: [
+		self createFramefulCallFrom: callerAddress.
+		self pushAddress: (receivers at: k).
+		self
+			runFrom: sendAddress
+			until: (cogMethods at: k) address + cogit noCheckEntryOffset.
+		self
+			assert: machineSimulator instructionPointerRegisterValue
+			equals: (cogMethods at: k) address + cogit noCheckEntryOffset ]
+]
+
+{ #category : 'helpers - send site' }
+VMPICCaseOrderingTest >> sendSiteTag [
+
+	^ cogit backend inlineCacheTagAt: sendSite
+]
+
+{ #category : 'helpers - send site' }
+VMPICCaseOrderingTest >> targetOfCase1In: pic [
+
+	^ cogit picTargetOf: (cogit picCaseTargetAt: 1 inPIC: pic) inPIC: pic
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testLinkedSendReachesEveryCase [
+
+	| pic |
+	pic := self newPIC.
+	self linkSendSiteTo: pic.
+	self extend: pic withCaseFromSendSite: 2.
+
+	0 to: 2 do: [ :k | self send: k times: 1 ]
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testMostHitCaseTakesCase1 [
+
+	| pic |
+	pic := self newPIC.
+	self linkSendSiteTo: pic.
+	self extend: pic withCaseFromSendSite: 2.
+	self send: 0 times: 1.
+	self send: 2 times: 3.
+
+	self extend: pic withCaseFromSendSite: 3.
+
+	self assert: self sendSiteTag equals: (picTypeTags at: 2).
+	self
+		assert: (self targetOfCase1In: pic)
+		equals: (cogMethods at: 2) address + cogit noCheckEntryOffset.
+	self assert: (cogit picCountOfCase: 1 inPIC: pic) equals: 3.
+	"The old case 1 (1 hit) is sorted with the others"
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: ({ 0. 1. 3 } collect: [ :k | picTypeTags at: k ]).
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 0) in: pic) equals: 1.
+	0 to: 3 do: [ :k | self send: k times: 1 ]
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testCase1StaysWhenItIsHitMost [
+
+	| pic |
+	pic := self newPIC.
+	self linkSendSiteTo: pic.
+	self extend: pic withCaseFromSendSite: 2.
+	self send: 0 times: 4.
+	self send: 2 times: 3.
+
+	self extend: pic withCaseFromSendSite: 3.
+
+	self assert: self sendSiteTag equals: (picTypeTags at: 0).
+	self
+		assert: (self targetOfCase1In: pic)
+		equals: (cogMethods at: 0) address + cogit noCheckEntryOffset.
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: ({ 2. 1. 3 } collect: [ :k | picTypeTags at: k ])
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testTieWithCase1KeepsCase1 [
+
+	| pic |
+	pic := self newPIC.
+	self linkSendSiteTo: pic.
+	self extend: pic withCaseFromSendSite: 2.
+	self send: 0 times: 2.
+	self send: 2 times: 2.
+
+	self extend: pic withCaseFromSendSite: 3.
+
+	self assert: self sendSiteTag equals: (picTypeTags at: 0)
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testWithoutSendSiteCase1Stays [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self hit: pic case: 2 times: 5.
+
+	self extend: pic withCase: 3.
+
+	self
+		assert: (self targetOfCase1In: pic)
+		equals: (cogMethods at: 0) address + cogit noCheckEntryOffset.
+	self assert: (self tagsInCheckOrder: pic) first equals: (picTypeTags at: 2)
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testFullPICPromotesMostHitCaseAndStopsCounting [
+	"The example of the xray: the type added after the first one and hit most is checked first"
+
+	| pic |
+	pic := self newPIC.
+	self linkSendSiteTo: pic.
+	2 to: 4 do: [ :k | self extend: pic withCaseFromSendSite: k ].
+	self send: 0 times: 1.
+	self send: 1 times: 2.
+	self send: 3 times: 5.
+
+	self extend: pic withCaseFromSendSite: 5.
+
+	self deny: (cogit picIsCounting: pic).
+	self assert: self sendSiteTag equals: (picTypeTags at: 3).
+	self
+		assert: (self targetOfCase1In: pic)
+		equals: (cogMethods at: 3) address + cogit noCheckEntryOffset.
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: ({ 1. 0. 2. 4. 5 } collect: [ :k | picTypeTags at: k ]).
+	0 to: 5 do: [ :k | self send: k times: 1 ]
+]
+
+{ #category : 'tests - case 1' }
+VMPICCaseOrderingTest >> testMachineCodeChecksPromotedCaseFirst [
+
+	| pic |
+	pic := self newPIC.
+	self linkSendSiteTo: pic.
+	self extend: pic withCaseFromSendSite: 2.
+	self send: 2 times: 3.
+	self extend: pic withCaseFromSendSite: 3.
+
+	"Sending receiver 2 does not go through any case after case 1"
+	self createFramefulCallFrom: callerAddress.
+	self pushAddress: (receivers at: 2).
+	self
+		runFrom: sendAddress
+		until: (cogMethods at: 2) address + cogit noCheckEntryOffset.
+	self
+		assert: machineSimulator instructionPointerRegisterValue
+		equals: (cogMethods at: 2) address + cogit noCheckEntryOffset.
+	self assert: (cogit picCountOfCase: 1 inPIC: pic) equals: 4
 ]

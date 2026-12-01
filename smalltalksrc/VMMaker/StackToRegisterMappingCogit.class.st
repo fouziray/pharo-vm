@@ -3749,9 +3749,11 @@ StackToRegisterMappingCogit >> populate: tuple withPICInfoFor: aPIC firstCacheTa
 		
 		classOop := objectRepresentation classForInlineCacheTag: cacheTag.
 		objectMemory storePointer: i * 2 - 1 ofObject: tuple withValue: classOop.
-		entryPoint := i = 1
-						ifTrue: [backEnd jumpLongTargetBeforeFollowingAddress: picCaseMachineCodePC]
-						ifFalse: [backEnd jumpLongConditionalTargetBeforeFollowingAddress: picCaseMachineCodePC].
+		entryPoint := self
+						picTargetOf: (i = 1
+							ifTrue: [backEnd jumpLongTargetBeforeFollowingAddress: picCaseMachineCodePC]
+							ifFalse: [backEnd jumpLongConditionalTargetBeforeFollowingAddress: picCaseMachineCodePC])
+						inPIC: aPIC. "a counting stub jumps to the real target"
 		"Find target from jump.  A jump to the MNU entry-point should collect #doesNotUnderstand:"
 		(aPIC containsAddress: entryPoint)
 			ifTrue: [ value := objectMemory splObj: SelectorDoesNotUnderstand ]
