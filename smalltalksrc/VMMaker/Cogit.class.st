@@ -3150,8 +3150,10 @@ Cogit >> allocateOpcodes: numberOfAbstractOpcodes bytecodes: numberOfBytecodes i
 
 { #category : 'in-line cacheing' }
 Cogit >> allowEarlyPromotionToMegamorphicIC [
+	"Global freeze: a monomorphic send site that misses gets its own closed PIC, even when
+	 another send site of the same selector already uses a megamorphic IC."
 	<inline: true>
-	^ true
+	^ false
 ]
 
 { #category : 'method map' }
@@ -10291,8 +10293,11 @@ Cogit >> picInterpretAbortOffset [
 
 { #category : 'in-line cacheing' }
 Cogit >> picIsFrozen: aPIC [
+	"Global freeze: every closed PIC is frozen, so a full PIC never becomes a megamorphic IC;
+	 a send that misses a full PIC is looked up without changing the PIC.
+	 (Per-PIC freezing, as set by publicSetFreezeFlagOn:, was ^ aPIC methodHeader == 1)"
 	<var: #aPIC type: #'CogMethod *'>
-	^  aPIC methodHeader == 1
+	^ true
 ]
 
 { #category : 'accessing' }

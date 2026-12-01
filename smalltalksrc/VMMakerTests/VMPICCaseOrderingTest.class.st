@@ -314,6 +314,66 @@ VMPICCaseOrderingTest >> testStopCountingThenExtendCountsAgain [
 	1 to: 3 do: [ :k | self hit: pic case: k times: 1 ]
 ]
 
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> tagsVisitedOnMissIn: pic [
+	"Single-step a send that misses every case and answer the class tags of cases 2..N in the
+	 order the machine code reaches them (the real check order, not the layout)"
+
+	| caseSize starts visited missReceiver pc steps |
+	caseSize := cogit instVarNamed: #picCaseSize.
+	starts := Dictionary new.
+	2 to: pic picNumCases do: [ :n |
+		starts
+			at: (cogit addressOfEndOfCase: n inPIC: pic) - caseSize
+			put: (cogit picCaseTagAt: n inPIC: pic) ].
+	visited := OrderedCollection new.
+	missReceiver := self newOldSpaceObjectWithSlots: 0 classIndex: receiverTag + 20.
+	machineSimulator receiverRegisterValue: missReceiver.
+	machineSimulator classRegisterValue: (picTypeTags at: 0).
+	pc := pic address + cogit entryOffset.
+	steps := 0.
+	[ pc ~= cogit cePICMissTrampoline and: [ (steps := steps + 1) < 1000 ] ] whileTrue: [
+		starts at: pc ifPresent: [ :tag | visited add: tag ].
+		machineSimulator startAt: pc until: 0 timeout: 0 count: 1.
+		pc := machineSimulator instructionPointerRegisterValue ].
+	self assert: pc equals: cogit cePICMissTrampoline.
+	^ visited asArray
+]
+
+{ #category : 'tests - ordering' }
+VMPICCaseOrderingTest >> testMachineCodeChecksMostHitCaseFirst [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self hit: pic case: 1 times: 1.
+	self hit: pic case: 2 times: 4.
+
+	self extend: pic withCase: 3.
+
+	self
+		assert: (self tagsVisitedOnMissIn: pic)
+		equals: { picTypeTags at: 2. picTypeTags at: 1. picTypeTags at: 3 }
+]
+
+{ #category : 'tests - ordering' }
+VMPICCaseOrderingTest >> testMachineCodeChecksFullPICByCounts [
+
+	| pic |
+	pic := self newPIC.
+	2 to: 4 do: [ :k | self extend: pic withCase: k ].
+	self hit: pic case: 1 times: 1.
+	self hit: pic case: 2 times: 2.
+	self hit: pic case: 3 times: 5.
+	self hit: pic case: 4 times: 3.
+
+	self extend: pic withCase: 5.
+
+	self
+		assert: (self tagsVisitedOnMissIn: pic)
+		equals: ({ 3. 4. 2. 1. 5 } collect: [ :k | picTypeTags at: k ])
+]
+
 { #category : 'tests - ordering' }
 VMPICCaseOrderingTest >> testTiesKeepTheOrderTheCasesWereAdded [
 
