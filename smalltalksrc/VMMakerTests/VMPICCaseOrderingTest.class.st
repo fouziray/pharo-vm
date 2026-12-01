@@ -1,0 +1,343 @@
+"
+Closed PICs that order their cases by hit count (Cogit>>rewriteCasesOfPIC:adding:tag:objRef:target:counting:).
+
+While a PIC is not full, its cases to machine code methods jump through counting stubs that add one to a counter
+(in the PIC counter pool) before jumping to the method. Each time a case is added, the cases are sorted by count,
+most hit first (case 1 stays first: its class is at the send site). When the PIC is full it stops counting:
+cases jump directly to their methods again.
+
+All the tests of the superclass also run here, with counting on.
+Receiver k (receivers at: k) has the class tag of case k (picTypeTags at: k).
+"
+Class {
+	#name : 'VMPICCaseOrderingTest',
+	#superclass : 'VMSimpleStackBasedCogitPolymorphicPICTest',
+	#instVars : [
+		'receivers',
+		'counterPool'
+	],
+	#pools : [
+		'CogMethodConstants'
+	],
+	#category : 'VMMakerTests-JitTests',
+	#package : 'VMMakerTests',
+	#tag : 'JitTests'
+}
+
+{ #category : 'testing' }
+VMPICCaseOrderingTest class >> shouldInheritSelectors [
+	"Also run the PIC tests of the superclass, with counting on"
+
+	^ true
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> assertPIC: pic hits: hitMethod [
+	"As in the superclass, except that a hit through a counting stub does not keep ClassReg
+	 (the stub uses it for the counter address)"
+
+	machineSimulator receiverRegisterValue: receiver.
+	machineSimulator classRegisterValue: (picTypeTags at: 0).
+	self
+		runFrom: pic address + cogit entryOffset
+		until: hitMethod address + cogit noCheckEntryOffset.
+	self
+		assert: machineSimulator instructionPointerRegisterValue
+		equals: hitMethod address + cogit noCheckEntryOffset.
+	self assert: machineSimulator receiverRegisterValue equals: receiver
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> countOfCaseWithTag: aTag in: pic [
+
+	2 to: pic picNumCases do: [ :n |
+		(cogit picCaseTagAt: n inPIC: pic) = aTag ifTrue: [
+			^ cogit picCountOfCase: n inPIC: pic ] ].
+	self fail: 'no case with this tag'
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> extend: pic withCase: k [
+
+	cogit
+		cogExtendPIC: pic
+		CaseNMethod: (compiledMethods at: k)
+		tag: (picTypeTags at: k)
+		isMNUCase: false
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> hit: pic case: k times: n [
+	"Send to receiver k through the PIC n times; each send must reach the method of case k"
+
+	n timesRepeat: [
+		machineSimulator receiverRegisterValue: (receivers at: k).
+		machineSimulator classRegisterValue: (picTypeTags at: 0).
+		self
+			runFrom: pic address + cogit entryOffset
+			until: (cogMethods at: k) address + cogit noCheckEntryOffset.
+		self
+			assert: machineSimulator instructionPointerRegisterValue
+			equals: (cogMethods at: k) address + cogit noCheckEntryOffset ]
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> newPIC [
+	"A PIC with case 0 (class at the send site) and case 1"
+
+	^ cogit
+		  cogPICSelector: selector
+		  numArgs: numArgs
+		  Case0Method: (cogMethods at: 0)
+		  Case1Method: (compiledMethods at: 1)
+		  tag: (picTypeTags at: 1)
+		  isMNUCase: false
+]
+
+{ #category : 'running' }
+VMPICCaseOrderingTest >> setUp [
+
+	super setUp.
+	"A pool of 4 counter blocks in the heap (writable by the simulated machine code)"
+	counterPool := self newOldSpaceObjectWithSlots: 4 * 5.
+	cogit
+		initializePICCounterPoolAt: counterPool + memory baseHeaderSize
+		blocks: 4.
+	receivers := Dictionary new.
+	0 to: 5 do: [ :k |
+		receivers
+			at: k
+			put: (self
+					 newOldSpaceObjectWithSlots: 0
+					 classIndex: (picTypeTags at: k)) ]
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> stopCounting [
+	"As a compaction does: stop all counting, then flush the instruction cache"
+
+	cogit stopCountingInAllPICs.
+	cogit
+		flushICacheFrom: cogit methodZoneBase
+		to: cogit methodZone freeStart
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> tagsInCheckOrder: pic [
+	"The class tags of cases 2..N in the order the PIC checks them (after case 1)"
+
+	^ (pic picNumCases to: 2 by: -1) collect: [ :n |
+		  cogit picCaseTagAt: n inPIC: pic ]
+]
+
+{ #category : 'helpers' }
+VMPICCaseOrderingTest >> targetOfCaseWithTag: aTag in: pic [
+
+	2 to: pic picNumCases do: [ :n |
+		(cogit picCaseTagAt: n inPIC: pic) = aTag ifTrue: [
+			^ cogit picCaseTargetAt: n inPIC: pic ] ].
+	self fail: 'no case with this tag'
+]
+
+{ #category : 'tests - counting' }
+VMPICCaseOrderingTest >> testCountsAreKeptWhenReordering [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self hit: pic case: 1 times: 1.
+	self hit: pic case: 2 times: 4.
+
+	self extend: pic withCase: 3.
+
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 2) in: pic) equals: 4.
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 1) in: pic) equals: 1.
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 3) in: pic) equals: 0
+]
+
+{ #category : 'tests - ordering' }
+VMPICCaseOrderingTest >> testExtensionPutsMostHitCaseFirst [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self hit: pic case: 1 times: 1.
+	self hit: pic case: 2 times: 4.
+
+	self extend: pic withCase: 3.
+
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: { picTypeTags at: 2. picTypeTags at: 1. picTypeTags at: 3 }
+]
+
+{ #category : 'tests - full' }
+VMPICCaseOrderingTest >> testFullPICJumpsDirectlyToMethods [
+
+	| pic |
+	pic := self newPIC.
+	2 to: 5 do: [ :k | self extend: pic withCase: k ].
+
+	self assert: pic picNumCases equals: 6. "MaxPICCases"
+	self deny: (cogit picIsCounting: pic).
+	1 to: 5 do: [ :k |
+		self
+			assert: (self targetOfCaseWithTag: (picTypeTags at: k) in: pic)
+			equals: (cogMethods at: k) address + cogit noCheckEntryOffset ]
+]
+
+{ #category : 'tests - full' }
+VMPICCaseOrderingTest >> testFullPICIsOrderedByCounts [
+
+	| pic |
+	pic := self newPIC.
+	2 to: 4 do: [ :k | self extend: pic withCase: k ].
+	self hit: pic case: 1 times: 1.
+	self hit: pic case: 2 times: 2.
+	self hit: pic case: 3 times: 5.
+	self hit: pic case: 4 times: 3.
+
+	"The last case fills the PIC: it has no hits and goes last"
+	self extend: pic withCase: 5.
+
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: ({ 3. 4. 2. 1. 5 } collect: [ :k | picTypeTags at: k ])
+]
+
+{ #category : 'tests - full' }
+VMPICCaseOrderingTest >> testFullPICStillHitsEveryCase [
+
+	| pic |
+	pic := self newPIC.
+	2 to: 4 do: [ :k | self extend: pic withCase: k ].
+	self hit: pic case: 3 times: 2.
+	self extend: pic withCase: 5.
+
+	0 to: 5 do: [ :k | self hit: pic case: k times: 1 ]
+]
+
+{ #category : 'tests - counting' }
+VMPICCaseOrderingTest >> testHitThroughStubReachesMethodAndCounts [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+
+	self hit: pic case: 2 times: 3.
+	self hit: pic case: 1 times: 2.
+
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 2) in: pic) equals: 3.
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 1) in: pic) equals: 2
+]
+
+{ #category : 'tests - counting' }
+VMPICCaseOrderingTest >> testHitsOfCase0AreNotCounted [
+
+	| pic |
+	pic := self newPIC.
+	self hit: pic case: 0 times: 3.
+
+	self assert: (self countOfCaseWithTag: (picTypeTags at: 1) in: pic) equals: 0
+]
+
+{ #category : 'tests - counting' }
+VMPICCaseOrderingTest >> testNewPICCountsItsSecondCase [
+
+	| pic |
+	pic := self newPIC.
+
+	self assert: (cogit picIsCounting: pic).
+	self
+		assert: (cogit picTargetOf: (cogit picCaseTargetAt: 2 inPIC: pic) inPIC: pic)
+		equals: (cogMethods at: 1) address + cogit noCheckEntryOffset
+]
+
+{ #category : 'tests - no pool' }
+VMPICCaseOrderingTest >> testWithoutPoolNewestCaseIsCheckedFirst [
+
+	| pic |
+	cogit initializePICCounterPoolAt: 0 blocks: 0.
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+
+	self deny: (cogit picIsCounting: pic).
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: { picTypeTags at: 2. picTypeTags at: 1 }
+]
+
+{ #category : 'tests - no pool' }
+VMPICCaseOrderingTest >> testPoolExhaustedPICDoesNotCountButWorks [
+
+	| first second |
+	cogit initializePICCounterPoolAt: counterPool + memory baseHeaderSize blocks: 1.
+	first := self newPIC.
+	second := self newPIC.
+	self extend: second withCase: 2.
+
+	self assert: (cogit picIsCounting: first).
+	self deny: (cogit picIsCounting: second).
+	1 to: 2 do: [ :k | self hit: second case: k times: 1 ]
+]
+
+{ #category : 'tests - stop' }
+VMPICCaseOrderingTest >> testStopCountingOrdersAndJumpsDirectly [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self extend: pic withCase: 3.
+	self hit: pic case: 3 times: 1.
+	self hit: pic case: 1 times: 3.
+
+	self stopCounting.
+
+	self deny: (cogit picIsCounting: pic).
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: ({ 1. 3. 2 } collect: [ :k | picTypeTags at: k ]).
+	1 to: 3 do: [ :k | self hit: pic case: k times: 1 ]
+]
+
+{ #category : 'tests - stop' }
+VMPICCaseOrderingTest >> testStopCountingThenExtendCountsAgain [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self stopCounting.
+
+	self extend: pic withCase: 3.
+
+	self assert: (cogit picIsCounting: pic).
+	1 to: 3 do: [ :k | self hit: pic case: k times: 1 ]
+]
+
+{ #category : 'tests - ordering' }
+VMPICCaseOrderingTest >> testTiesKeepTheOrderTheCasesWereAdded [
+
+	| pic |
+	pic := self newPIC.
+	2 to: 4 do: [ :k | self extend: pic withCase: k ].
+
+	self
+		assert: (self tagsInCheckOrder: pic) asArray
+		equals: ({ 1. 2. 3. 4 } collect: [ :k | picTypeTags at: k ])
+]
+
+{ #category : 'tests - stubs' }
+VMPICCaseOrderingTest >> testFreedTargetIsFoundThroughStub [
+
+	| pic |
+	pic := self newPIC.
+	self extend: pic withCase: 2.
+	self assert: (cogit picIsCounting: pic).
+
+	"picHasFreedTargets: checks the target types; the test methods have none"
+	0 to: 2 do: [ :k | (cogMethods at: k) cmType: CMMethod ].
+	self assert: (cogit picI: pic hasTarget: (cogMethods at: 2)).
+	self deny: (cogit picHasFreedTargets: pic).
+	(cogMethods at: 2) cmType: CMFree.
+	self assert: (cogit picHasFreedTargets: pic)
+]
