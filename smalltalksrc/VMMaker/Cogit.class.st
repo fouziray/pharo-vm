@@ -3826,7 +3826,8 @@ Cogit >> cePICMiss: aPIC receiver: receiver [
 		cogExtendPIC: aPIC
 		CaseNMethod: newTargetMethodOrNil
 		tag: (objectRepresentation inlineCacheTagForInstance: receiver)
-		isMNUCase: errorSelectorOrNil = SelectorDoesNotUnderstand.
+		isMNUCase: errorSelectorOrNil = SelectorDoesNotUnderstand
+		sendSite: callerReturnAddress.
 
 	"Jump back into the pic at its entry in case this is an MNU."
 	coInterpreter
@@ -4524,6 +4525,21 @@ Cogit >> cogCodeConstituents: withDetails [
 { #category : 'in-line cacheing' }
 Cogit >> cogExtendPIC: aPIC CaseNMethod: caseNMethod tag: caseNTag isMNUCase: isMNUCase [
 	<api>
+	"Extend aPIC with the supplied case. The send site is not known: case 1 stays as it is."
+	<var: #aPIC type: #'CogMethod *'>
+	^ self
+		  cogExtendPIC: aPIC
+		  CaseNMethod: caseNMethod
+		  tag: caseNTag
+		  isMNUCase: isMNUCase
+		  sendSite: 0
+]
+
+{ #category : 'in-line cacheing' }
+Cogit >> cogExtendPIC: aPIC CaseNMethod: caseNMethod tag: caseNTag isMNUCase: isMNUCase sendSite: sendSiteReturnAddress [
+	"sendSiteReturnAddress is the return address of the (only) send linked to aPIC, or 0 if it is
+	 not known. When the cases are ordered by hit count and it is known, the most hit case can
+	 take case 1, whose class tag is at the send site."
 	"Extend the aPIC with the supplied case.  If caseNMethod is cogged dispatch direct to
 	 its unchecked entry-point.  If caseNMethod is not cogged, jump to the fast interpreter
 	 dispatch, and if isMNUCase then dispatch to fast MNU invocation and mark the aPIC as
@@ -4556,7 +4572,8 @@ Cogit >> cogExtendPIC: aPIC CaseNMethod: caseNMethod tag: caseNTag isMNUCase: is
 						tag: caseNTag
 						objRef: operand
 						target: target
-						counting: aPIC picNumCases + 1 < MaxPICCases]
+						counting: aPIC picNumCases + 1 < MaxPICCases
+						sendSite: sendSiteReturnAddress]
 				ifFalse:
 					["find the end address of the new case"
 					address := self addressOfEndOfCase: aPIC picNumCases +1 inPIC: aPIC.
@@ -4569,7 +4586,12 @@ Cogit >> cogExtendPIC: aPIC CaseNMethod: caseNMethod tag: caseNTag isMNUCase: is
 					"update the header flag for the number of cases"
 					aPIC picNumCases: aPIC picNumCases + 1]]
 
-		flushingCacheWith:  [self flushICacheFrom: aPIC asUnsignedInteger to: aPIC asUnsignedInteger + picSize].
+		flushingCacheWith:
+			[self flushICacheFrom: aPIC asUnsignedInteger to: aPIC asUnsignedInteger + picSize.
+			 sendSiteReturnAddress ~= 0 ifTrue: "its class tag may have been rewritten"
+				[self
+					flushICacheFrom: sendSiteReturnAddress asUnsignedInteger - 32
+					to: sendSiteReturnAddress asUnsignedInteger]].
 
 	^0
 ]
@@ -5617,20 +5639,32 @@ Cogit >> configurePIC: aPIC Case0: case0CogMethod Case1Method: case1Method tag: 
 				               ifNil: [ self picAbortAddress: aPIC ]
 				               ifNotNil: [
 				               aPIC asInteger + self picInterpretAbortOffset ] ].
+	"Count the hits of both cases (see rewriteCasesOfPIC:adding:tag:objRef:target:counting:sendSite:)"
+	counterBlock := picCounterPool = 0
+		                ifTrue: [ 0 ]
+		                ifFalse: [ self allocatePICCounterBlock ].
+
 	"set the jump to the case0 method"
+	caseTarget := case0CogMethod asInteger + cmNoCheckEntryOffset.
+	counterBlock ~= 0 ifTrue: [
+		self
+			bindPICStub: self picCase1StubIndex
+			inPIC: aPIC
+			target: caseTarget
+			counter: counterBlock + (self picCase1StubIndex * objectMemory wordSize)
+			count: 0.
+		caseTarget := self picStubAddress: self picCase1StubIndex inPIC: aPIC ].
 	backEnd
 		rewriteJumpLongAt: aPIC asInteger + firstPICCaseOffset
-		target: case0CogMethod asInteger + cmNoCheckEntryOffset.
-	
+		target: caseTarget.
+
 	"update the pic case"
 	caseEndAddress := self addressOfEndOfCase: 2 inPIC: aPIC.
 	caseTarget := (isMNUCase
 		               ifTrue: [ self picAbortAddress: aPIC ]
 		               ifFalse: [ targetEntry ]) asInteger.
-	"Count the hits of this case (see rewriteCasesOfPIC:adding:tag:objRef:target:counting:)"
-	(picCounterPool ~= 0 and: [
-		 (self pic: aPIC containsAddress: caseTarget) not and: [
-			 (counterBlock := self allocatePICCounterBlock) ~= 0 ] ]) ifTrue: [
+	(counterBlock ~= 0 and: [
+		 (self pic: aPIC containsAddress: caseTarget) not ]) ifTrue: [
 		self
 			bindPICStub: 0
 			inPIC: aPIC
@@ -7673,7 +7707,7 @@ Cogit >> generatePICPrototype [
 	"stack allocate the various collections so that they
 	 are effectively garbage collected on return."
 	"9 instructions per case, plus 8 per counting stub (see compilePICCountingStubs)"
-	self allocateOpcodes: MaxPICCases * 9 + (MaxPICCases - 1 * 8) bytecodes: 0.
+	self allocateOpcodes: MaxPICCases * 9 + (MaxPICCases * 8) bytecodes: 0.
 	methodLabel address: methodZoneBase; dependent: nil. "for pc-relative MoveCw: aPIC R: ClassReg"
 	self compilePolymorphicICPrototype.
 	self computeMaximumSizes.
@@ -12276,8 +12310,9 @@ Cogit >> bindPICStub: stubIndex inPIC: aPIC target: target counter: counterAddre
 
 { #category : 'in-line cacheing - case ordering' }
 Cogit >> compilePICCountingStubs [
-	"One counting stub per reorderable case (cases 2 to MaxPICCases; the class of case 1 is at the
-	 send site). While a PIC fills, a case to a machine code method jumps to its stub instead of the
+	"One counting stub per case: stubs 0 to MaxPICCases - 2 for the cases 2 to MaxPICCases, by rank,
+	 and the last one (picCase1StubIndex) for case 1. While a PIC fills, a case to a machine code
+	 method jumps to its stub instead of the
 	 method; the stub adds one to the case's counter and jumps to the method. The counters are
 	 outside the code zone (it is not writable while machine code runs on some platforms), in the
 	 counter pool. TempReg and ClassReg are dead after a PIC hit: the hit enters the target at its
@@ -12285,7 +12320,7 @@ Cogit >> compilePICCountingStubs [
 	 bindPICStub:inPIC:target:counter:count:."
 
 	<inline: true>
-	0 to: MaxPICCases - 2 do: [ :stubIndex |
+	0 to: MaxPICCases - 1 do: [ :stubIndex |
 		| stubLabel |
 		stubLabel := self Label.
 		stubIndex = 0 ifTrue: [ picFirstStubLabel := stubLabel ].
@@ -12344,6 +12379,14 @@ Cogit >> pic: aPIC containsAddress: address [
 ]
 
 { #category : 'in-line cacheing - case ordering' }
+Cogit >> picCase1StubIndex [
+	"The last counting stub counts the hits of case 1"
+
+	<inline: true>
+	^ MaxPICCases - 1
+]
+
+{ #category : 'in-line cacheing - case ordering' }
 Cogit >> picCaseTargetAt: n inPIC: aPIC [
 	"Answer where case n of aPIC jumps (a counting stub, a method entry or an abort of the PIC)"
 
@@ -12377,7 +12420,6 @@ Cogit >> picCountOfCase: n inPIC: aPIC [
 	<returnTypeC: #sqInt>
 	<var: #aPIC type: #'CogMethod *'>
 	| stubIndex |
-	n = 1 ifTrue: [ ^ 0 ].
 	stubIndex := self
 		             picStubIndexOf: (self picCaseTargetAt: n inPIC: aPIC)
 		             inPIC: aPIC.
@@ -12401,7 +12443,7 @@ Cogit >> picCounterBlockOf: aPIC [
 
 	<var: #aPIC type: #'CogMethod *'>
 	| stubIndex |
-	2 to: aPIC picNumCases do: [ :n |
+	1 to: aPIC picNumCases do: [ :n |
 		stubIndex := self
 			             picStubIndexOf: (self picCaseTargetAt: n inPIC: aPIC)
 			             inPIC: aPIC.
@@ -12415,7 +12457,7 @@ Cogit >> picCounterBlockOf: aPIC [
 Cogit >> picCounterBlockSize [
 
 	<inline: true>
-	^ MaxPICCases - 1 * objectMemory wordSize
+	^ MaxPICCases * objectMemory wordSize
 ]
 
 { #category : 'in-line cacheing - case ordering' }
@@ -12433,7 +12475,7 @@ Cogit >> picIsCounting: aPIC [
 	<api>
 	<returnTypeC: #sqInt>
 	<var: #aPIC type: #'CogMethod *'>
-	2 to: aPIC picNumCases do: [ :n |
+	1 to: aPIC picNumCases do: [ :n |
 		(self
 			 picStubIndexOf: (self picCaseTargetAt: n inPIC: aPIC)
 			 inPIC: aPIC) >= 0 ifTrue: [ ^ true ] ].
@@ -12458,7 +12500,7 @@ Cogit >> picStubIndexOf: entryPoint inPIC: aPIC [
 	| offset |
 	offset := entryPoint - (aPIC asInteger + picStubsOffset).
 	(offset >= 0 and: [
-		 offset < (MaxPICCases - 1 * picStubSize) and: [
+		 offset < (MaxPICCases * picStubSize) and: [
 			 offset \\ picStubSize = 0 ] ]) ifFalse: [ ^ -1 ].
 	^ offset // picStubSize
 ]
@@ -12479,21 +12521,26 @@ Cogit >> picTargetOf: entryPoint inPIC: aPIC [
 ]
 
 { #category : 'in-line cacheing - case ordering' }
-Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef target: newTarget counting: keepCounting [
+Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef target: newTarget counting: keepCounting sendSite: sendSiteReturnAddress [
 	"Rewrite cases 2 to N of aPIC in decreasing order of hit count, adding a new case if addCase
-	 (it starts at 0 hits, so it goes after the cases that were hit). Case 1 stays: its class tag is
-	 at the send site. After case 1, the PIC checks the case at the highest position first, down to
-	 case 2, so the most frequent case goes to the highest position. Ties keep their order.
+	 (it starts at 0 hits, so it goes after the cases that were hit). After case 1, the PIC checks
+	 the case at the highest position first, down to case 2, so the most frequent case goes to the
+	 highest position. Ties keep their order.
+	 Case 1 is checked first, but its class tag is at the send site. If sendSiteReturnAddress is not
+	 0 (the return address of the send linked to aPIC), the most hit case that jumps to a machine
+	 code method takes case 1 when it has more hits than case 1: the class tag of the send site is
+	 rewritten, and the old case 1 is sorted with the others.
 	 If keepCounting, the cases to machine code methods jump through counting stubs that keep the
 	 counts; otherwise they jump directly to their targets and the PIC stops counting.
-	 Code zone writes must be enabled; the caller flushes the instruction cache."
+	 Code zone writes must be enabled; the caller flushes the instruction cache (of the PIC and of
+	 the send site)."
 
 	<var: #aPIC type: #'CogMethod *'>
 	<var: #tags declareC: 'sqInt tags[MaxPICCases]'>
 	<var: #objRefs declareC: 'sqInt objRefs[MaxPICCases]'>
 	<var: #targets declareC: 'sqInt targets[MaxPICCases]'>
 	<var: #counts declareC: 'sqInt counts[MaxPICCases]'>
-	| numCases count pc entryPoint stubIndex counterBlock target tags objRefs targets counts |
+	| numCases count pc entryPoint stubIndex counterBlock target tags objRefs targets counts case1Target case1Count best swap |
 	self cCode: [  ] inSmalltalk: [
 		tags := CArrayAccessor on: (Array new: MaxPICCases).
 		objRefs := CArrayAccessor on: (Array new: MaxPICCases).
@@ -12503,6 +12550,12 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 	counterBlock := keepCounting
 		                ifTrue: [ self picCounterBlockOf: aPIC ]
 		                ifFalse: [ 0 ].
+
+	"Case 1: its target and count (its class tag is at the send site)"
+	case1Count := self picCountOfCase: 1 inPIC: aPIC.
+	case1Target := self
+		               picTargetOf: (self picCaseTargetAt: 1 inPIC: aPIC)
+		               inPIC: aPIC.
 
 	"Read the cases in the order they are checked, with their counts"
 	numCases := aPIC picNumCases.
@@ -12530,9 +12583,31 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 		counts at: count put: 0.
 		count := count + 1 ].
 
+	"Promote the most hit case to case 1. Only a case to a machine code method can take case 1
+	 (no objRef: case 1 jumps to the method like a monomorphic send)."
+	(sendSiteReturnAddress ~= 0 and: [
+		 (self pic: aPIC containsAddress: case1Target) not ]) ifTrue: [
+		best := -1.
+		0 to: count - 1 do: [ :i |
+			((self pic: aPIC containsAddress: (targets at: i)) not and: [
+				 (objRefs at: i) = 0 and: [
+					 (counts at: i) > (best < 0
+						  ifTrue: [ case1Count ]
+						  ifFalse: [ counts at: best ]) ] ]) ifTrue: [ best := i ] ].
+		best >= 0 ifTrue: [
+			swap := tags at: best.
+			tags at: best put: (backEnd inlineCacheTagAt: sendSiteReturnAddress).
+			backEnd rewriteInlineCacheTag: swap at: sendSiteReturnAddress.
+			swap := targets at: best.
+			targets at: best put: case1Target.
+			case1Target := swap.
+			swap := counts at: best.
+			counts at: best put: case1Count.
+			case1Count := swap ] ].
+
 	"Stable insertion sort, most hits first"
 	1 to: count - 1 do: [ :i |
-		| j swap |
+		| j |
 		j := i.
 		[ j > 0 and: [ (counts at: j - 1) < (counts at: j) ] ] whileTrue: [
 			swap := counts at: j. counts at: j put: (counts at: j - 1). counts at: j - 1 put: swap.
@@ -12557,6 +12632,19 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 			tag: (tags at: i)
 			objRef: (objRefs at: i)
 			target: target ].
+
+	"Case 1"
+	target := case1Target.
+	(counterBlock ~= 0 and: [ (self pic: aPIC containsAddress: target) not ]) ifTrue: [
+		self
+			bindPICStub: self picCase1StubIndex
+			inPIC: aPIC
+			target: target
+			counter: counterBlock + (self picCase1StubIndex * objectMemory wordSize)
+			count: case1Count.
+		target := self picStubAddress: self picCase1StubIndex inPIC: aPIC ].
+	backEnd rewriteJumpLongAt: aPIC asInteger + firstPICCaseOffset target: target.
+
 	aPIC picNumCases: count + 1.
 	count > 0 ifTrue: [
 		self
@@ -12586,7 +12674,8 @@ Cogit >> stopCountingInAllPICs [
 					tag: 0
 					objRef: 0
 					target: 0
-					counting: false ].
+					counting: false
+					sendSite: 0 ].
 		cogMethod := methodZone methodAfter: cogMethod ].
 	picCounterPoolNext := 0.
 	^ 0
