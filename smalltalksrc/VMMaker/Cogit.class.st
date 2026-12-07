@@ -12284,10 +12284,11 @@ Cogit >> zeroOpcodeIndexForNewOpcodes [
 
 { #category : 'in-line cacheing - case ordering' }
 Cogit >> allocatePICCounterBlock [
-	"Answer the address of a free block of MaxPICCases - 1 counters, or 0 if the pool is exhausted
+	"Answer the address of a free block of MaxPICCases counters, or 0 if the pool is exhausted
 	 (or there is no pool). Blocks are handed out in order; the pool is reset when no PIC counts any
 	 more (stopCountingInAllPICs, voidCogCompiledCode)."
 
+	<returnTypeC: #sqInt>
 	picCounterPoolNext >= picCounterPoolBlocks ifTrue: [ ^ 0 ].
 	picCounterPoolNext := picCounterPoolNext + 1.
 	^ picCounterPool + (picCounterPoolNext - 1 * self picCounterBlockSize)
@@ -12351,9 +12352,14 @@ Cogit >> initializePICCounterPoolAt: address blocks: numberOfBlocks [
 Cogit >> initializePICCounterPoolBelow: endAddress [
 	"Allocate the PIC counter pool and answer the end of the method zone. In C the pool is on the
 	 heap (the code zone may not be writable from machine code); in simulation it is taken from the
-	 end of the code zone."
+	 end of the code zone.
+	 With the environment variable PHARO_PIC_NO_REORDER set there is no pool: PICs keep the original
+	 order (newest case first), with the same PIC size and code (a control for benchmarks)."
 
 	| bytes pool limit |
+	(self cCode: 'getenv("PHARO_PIC_NO_REORDER") != 0' inSmalltalk: [ false ]) ifTrue: [
+		self initializePICCounterPoolAt: 0 blocks: 0.
+		^ endAddress ].
 	bytes := self picCounterPoolDefaultBlocks * self picCounterBlockSize.
 	self
 		cCode: [
@@ -12431,6 +12437,7 @@ Cogit >> picCountOfCase: n inPIC: aPIC [
 { #category : 'in-line cacheing - case ordering' }
 Cogit >> picCounterAddressOfStub: stubIndex inPIC: aPIC [
 
+	<returnTypeC: #sqInt>
 	<var: #aPIC type: #'CogMethod *'>
 	^ backEnd literalBeforeFollowingAddress:
 		  (self picStubAddress: stubIndex inPIC: aPIC)
@@ -12441,6 +12448,7 @@ Cogit >> picCounterAddressOfStub: stubIndex inPIC: aPIC [
 Cogit >> picCounterBlockOf: aPIC [
 	"Answer the counter block of aPIC if it counts, otherwise a new one (0 if none is left)"
 
+	<returnTypeC: #sqInt>
 	<var: #aPIC type: #'CogMethod *'>
 	| stubIndex |
 	1 to: aPIC picNumCases do: [ :n |
