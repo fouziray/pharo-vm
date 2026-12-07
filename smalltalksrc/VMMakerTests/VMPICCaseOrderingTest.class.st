@@ -606,3 +606,56 @@ VMPICCaseOrderingTest >> testMachineCodeChecksPromotedCaseFirst [
 		equals: (cogMethods at: 2) address + cogit noCheckEntryOffset.
 	self assert: (cogit picCountOfCase: 1 inPIC: pic) equals: 4
 ]
+
+{ #category : 'tests - max cases' }
+VMPICCaseOrderingTest >> testByDefaultPICHoldsMaxPICCases [
+
+	| pic max |
+	max := Cogit classVarNamed: #MaxPICCases.
+	self assert: cogit picMaxCases equals: max.
+	self assert: cogit picMaxCasesFromEnvironment equals: max.
+	pic := self newPIC.
+	2 to: max - 1 do: [ :k |
+		self deny: (cogit picIsFull: pic).
+		self extend: pic withCase: k ].
+	self assert: pic picNumCases equals: max.
+	self assert: (cogit picIsFull: pic)
+]
+
+{ #category : 'tests - max cases' }
+VMPICCaseOrderingTest >> testPICWithMaxCasesIsFullAtThatSize [
+
+	| pic |
+	cogit instVarNamed: #picMaxCases put: 3.
+	pic := self newPIC.
+	self deny: (cogit picIsFull: pic).
+	self extend: pic withCase: 2.
+	self assert: pic picNumCases equals: 3.
+	self assert: (cogit picIsFull: pic)
+]
+
+{ #category : 'tests - max cases' }
+VMPICCaseOrderingTest >> testPICWithMaxCasesStopsCountingAtThatSize [
+	"Counting stops when the PIC reaches picMaxCases (as at MaxPICCases by default): its cases
+	 jump directly to their methods"
+
+	| pic |
+	cogit instVarNamed: #picMaxCases put: 3.
+	pic := self newPIC.
+	self assert: (cogit picIsCounting: pic).
+	self extend: pic withCase: 2.
+	self deny: (cogit picIsCounting: pic).
+	0 to: 2 do: [ :k | self hit: pic case: k times: 1 ]
+]
+
+{ #category : 'tests - max cases' }
+VMPICCaseOrderingTest >> testPICWithMaxCasesTwoIsFullWhenCreated [
+
+	| pic |
+	cogit instVarNamed: #picMaxCases put: 2.
+	pic := self newPIC.
+	self assert: pic picNumCases equals: 2.
+	self assert: (cogit picIsFull: pic).
+	self deny: (cogit picIsCounting: pic).
+	0 to: 1 do: [ :k | self hit: pic case: k times: 1 ]
+]

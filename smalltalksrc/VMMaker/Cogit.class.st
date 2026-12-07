@@ -259,6 +259,7 @@ Class {
 		'picCounterPool',
 		'picCounterPoolBlocks',
 		'picCounterPoolNext',
+		'picMaxCases',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
 		'lastSendTrampoline'
@@ -3553,8 +3554,8 @@ Cogit >> ceCPICMiss: cPIC receiver: receiver [
 	self deny: (backEnd inlineCacheTagAt: callerReturnAddress)
 		= self isMNUPicAbortDiscriminatorValue.
 
-	"Transition to megamorphic if the PIC is full"
-	MaxPICCases <= cPIC picNumCases ifTrue: [
+	"Transition to megamorphic if the PIC is full (it holds at most picMaxCases cases)"
+	(self picIsFull: cPIC) ifTrue: [
 		((methodZone methodFor: cPIC)  methodHeader = 1) ifFalse: [ 
 			self
 				patchToMegamorphicICFor: cPIC selector
@@ -3785,8 +3786,8 @@ Cogit >> cePICMiss: aPIC receiver: receiver [
 	self deny: (backEnd inlineCacheTagAt: callerReturnAddress)
 		= self isMNUPicAbortDiscriminatorValue.
 
-	"Transition to megamorphic if the PIC is full"
-	(MaxPICCases <= aPIC picNumCases) ifTrue: [
+	"Transition to megamorphic if the PIC is full (it holds at most picMaxCases cases)"
+	(self picIsFull: aPIC) ifTrue: [
 		(self picIsFrozen: aPIC) ifFalse: [
 			self
 				patchToMegamorphicICFor: aPIC selector
@@ -4572,7 +4573,7 @@ Cogit >> cogExtendPIC: aPIC CaseNMethod: caseNMethod tag: caseNTag isMNUCase: is
 						tag: caseNTag
 						objRef: operand
 						target: target
-						counting: aPIC picNumCases + 1 < MaxPICCases
+						counting: aPIC picNumCases + 1 < self picMaxCases
 						sendSite: sendSiteReturnAddress]
 				ifFalse:
 					["find the end address of the new case"
@@ -5639,8 +5640,9 @@ Cogit >> configurePIC: aPIC Case0: case0CogMethod Case1Method: case1Method tag: 
 				               ifNil: [ self picAbortAddress: aPIC ]
 				               ifNotNil: [
 				               aPIC asInteger + self picInterpretAbortOffset ] ].
-	"Count the hits of both cases (see rewriteCasesOfPIC:adding:tag:objRef:target:counting:sendSite:)"
-	counterBlock := picCounterPool = 0
+	"Count the hits of both cases (see rewriteCasesOfPIC:adding:tag:objRef:target:counting:sendSite:),
+	 unless the PIC is already full (picMaxCases = 2)"
+	counterBlock := (picCounterPool = 0 or: [ self picMaxCases <= 2 ])
 		                ifTrue: [ 0 ]
 		                ifFalse: [ self allocatePICCounterBlock ].
 
@@ -8354,6 +8356,7 @@ Cogit >> initializeCodeZoneFrom: startAddress upTo: endAddress [
 	minValidCallAddress := (codeBase min: coInterpreter interpretAddress)
 		                       min: coInterpreter primitiveFailAddress.
 	zoneLimit := self initializePICCounterPoolBelow: endAddress.
+	picMaxCases := self picMaxCasesFromEnvironment.
 	methodZone manageFrom: methodZoneBase to: zoneLimit.
 	self enableCodeZoneWriteDuring: [
 		self maybeGenerateCheckFeatures.
@@ -11452,6 +11455,7 @@ Cogit >> setInterpreter: aCoInterpreter [
 	processor := ProcessorClass new.
 	simulatedAddresses := Dictionary new.
 	picCounterPool := picCounterPoolBlocks := picCounterPoolNext := 0.
+	picMaxCases := MaxPICCases.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12687,4 +12691,38 @@ Cogit >> stopCountingInAllPICs [
 		cogMethod := methodZone methodAfter: cogMethod ].
 	picCounterPoolNext := 0.
 	^ 0
+]
+
+{ #category : 'in-line cacheing' }
+Cogit >> picMaxCases [
+	"Answer the maximum number of cases of a closed PIC: MaxPICCases, or less when set with
+	 PHARO_PIC_MAX_CASES (see picMaxCasesFromEnvironment). A PIC is full, and stays frozen with the
+	 global freeze, once it holds that many cases. PICs keep the MaxPICCases layout."
+
+	<inline: true>
+	^ self cCode: [ picMaxCases ] inSmalltalk: [ picMaxCases ifNil: [ MaxPICCases ] ]
+]
+
+{ #category : 'in-line cacheing' }
+Cogit >> picMaxCasesFromEnvironment [
+	"Answer the value of the environment variable PHARO_PIC_MAX_CASES if it is between 2 and
+	 MaxPICCases, otherwise MaxPICCases. Used to measure PICs frozen at a smaller size."
+
+	| n |
+	n := self
+		     cCode: '(getenv("PHARO_PIC_MAX_CASES") ? atoi(getenv("PHARO_PIC_MAX_CASES")) : 0)'
+		     inSmalltalk: [ 0 ].
+	^ (n >= 2 and: [ n <= MaxPICCases ])
+		  ifTrue: [ n ]
+		  ifFalse: [ MaxPICCases ]
+]
+
+{ #category : 'in-line cacheing' }
+Cogit >> picIsFull: aPIC [
+	"A closed PIC is full when it holds picMaxCases cases: a miss then does not extend it (and,
+	 with the global freeze, does not turn it into a megamorphic IC either)."
+
+	<inline: true>
+	<var: #aPIC type: #'CogMethod *'>
+	^ self picMaxCases <= aPIC picNumCases
 ]
