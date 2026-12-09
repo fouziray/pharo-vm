@@ -12820,6 +12820,8 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	 it (see initializePICMissProfilingFromEnvironment). Answer 0."
 
 	<var: #aPIC type: #'CogMethod *'>
+	<var: #target type: #sqInt>
+	<var: #operand type: #sqInt>
 	| profile misses top count operand target |
 	profile := self picMissEntryFor: aPIC create: true.
 	profile = 0 ifTrue: [ ^ 0 ].
