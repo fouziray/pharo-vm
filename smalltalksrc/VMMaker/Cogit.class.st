@@ -12820,17 +12820,17 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	 it (see initializePICMissProfilingFromEnvironment). Answer 0."
 
 	<var: #aPIC type: #'CogMethod *'>
-	| entry misses top count operand target |
-	entry := self picMissEntryFor: aPIC create: true.
-	entry = 0 ifTrue: [ ^ 0 ].
-	self picMissEntry: entry countTag: tag.
-	misses := (self picMissEntry: entry at: 1) + 1.
-	self picMissEntry: entry at: 1 put: misses.
+	| profile misses top count operand target |
+	profile := self picMissEntryFor: aPIC create: true.
+	profile = 0 ifTrue: [ ^ 0 ].
+	self picMissEntry: profile countTag: tag.
+	misses := (self picMissEntry: profile at: 1) + 1.
+	self picMissEntry: profile at: 1 put: misses.
 	misses < picMissThreshold ifTrue: [ ^ 0 ].
 
-	(self picMissEntry: entry at: 2) = 0 ifTrue: [
+	(self picMissEntry: profile at: 2) = 0 ifTrue: [
 		"Frequent misses: count the hits of the cases for the next picMissThreshold misses"
-		self picMissResetEntry: entry.
+		self picMissResetEntry: profile.
 		picCounterPoolNext < picCounterPoolBlocks ifFalse: [ ^ 0 ].
 		self
 			enableCodeZoneWriteDuring: [
@@ -12846,13 +12846,13 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 				self
 					flushICacheFrom: aPIC asUnsignedInteger
 					to: aPIC asUnsignedInteger + picSize ].
-		self picMissEntry: entry at: 2 put: 1.
+		self picMissEntry: profile at: 2 put: 1.
 		^ 0 ].
 
 	"Profiling done: decide on a miss of the most missed class (or after twice the window)"
-	top := self picMissEntryTopTag: entry.
+	top := self picMissEntryTopTag: profile.
 	(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
-	count := self picMissEntry: entry countOf: tag.
+	count := self picMissEntry: profile countOf: tag.
 	methodOrNil isNil
 		ifTrue: [
 			operand := target := 0.
@@ -12885,7 +12885,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 				self
 					flushICacheFrom: sendSiteReturnAddress asUnsignedInteger - 32
 					to: sendSiteReturnAddress asUnsignedInteger ] ].
-	self picMissResetEntry: entry.
+	self picMissResetEntry: profile.
 	^ 0
 ]
 
@@ -12912,45 +12912,45 @@ Cogit >> notePICMissOf: aPIC receiver: receiver sendSite: sendSiteReturnAddress 
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
-Cogit >> picMissEntry: entry at: index [
+Cogit >> picMissEntry: profile at: index [
 	"Word index of a miss profile: 0 the PIC, 1 misses, 2 state (0 stable, 1 profiling),
 	 3 + 2k the class tag of missed class k, 4 + 2k its misses (k < MaxPICCases)"
 
 	<inline: true>
-	^ objectMemory longAt: entry + (index * objectMemory wordSize)
+	^ objectMemory longAt: profile + (index * objectMemory wordSize)
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
-Cogit >> picMissEntry: entry at: index put: value [
+Cogit >> picMissEntry: profile at: index put: value [
 
 	<inline: true>
-	^ objectMemory longAt: entry + (index * objectMemory wordSize) put: value
+	^ objectMemory longAt: profile + (index * objectMemory wordSize) put: value
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
-Cogit >> picMissEntry: entry countOf: tag [
+Cogit >> picMissEntry: profile countOf: tag [
 	"Answer how many times class tag missed (0 if not recorded)"
 
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: entry at: 3 + (2 * k)) = tag ifTrue: [
-			^ self picMissEntry: entry at: 4 + (2 * k) ] ].
+		(self picMissEntry: profile at: 3 + (2 * k)) = tag ifTrue: [
+			^ self picMissEntry: profile at: 4 + (2 * k) ] ].
 	^ 0
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
-Cogit >> picMissEntry: entry countTag: tag [
+Cogit >> picMissEntry: profile countTag: tag [
 	"Count a miss of class tag (only the first MaxPICCases missed classes are recorded)"
 
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: entry at: 3 + (2 * k)) = tag ifTrue: [
+		(self picMissEntry: profile at: 3 + (2 * k)) = tag ifTrue: [
 			self
-				picMissEntry: entry
+				picMissEntry: profile
 				at: 4 + (2 * k)
-				put: (self picMissEntry: entry at: 4 + (2 * k)) + 1.
+				put: (self picMissEntry: profile at: 4 + (2 * k)) + 1.
 			^ 0 ].
-		(self picMissEntry: entry at: 3 + (2 * k)) = 0 ifTrue: [
-			self picMissEntry: entry at: 3 + (2 * k) put: tag.
-			self picMissEntry: entry at: 4 + (2 * k) put: 1.
+		(self picMissEntry: profile at: 3 + (2 * k)) = 0 ifTrue: [
+			self picMissEntry: profile at: 3 + (2 * k) put: tag.
+			self picMissEntry: profile at: 4 + (2 * k) put: 1.
 			^ 0 ] ].
 	^ 0
 ]
@@ -12976,15 +12976,15 @@ Cogit >> picMissEntryFor: aPIC create: create [
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
-Cogit >> picMissEntryTopTag: entry [
+Cogit >> picMissEntryTopTag: profile [
 	"Answer the class tag missed most often (0 if none)"
 
 	| top topCount |
 	top := topCount := 0.
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: entry at: 4 + (2 * k)) > topCount ifTrue: [
-			topCount := self picMissEntry: entry at: 4 + (2 * k).
-			top := self picMissEntry: entry at: 3 + (2 * k) ] ].
+		(self picMissEntry: profile at: 4 + (2 * k)) > topCount ifTrue: [
+			topCount := self picMissEntry: profile at: 4 + (2 * k).
+			top := self picMissEntry: profile at: 3 + (2 * k) ] ].
 	^ top
 ]
 
@@ -12996,11 +12996,11 @@ Cogit >> picMissEntryWords [
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
-Cogit >> picMissResetEntry: entry [
+Cogit >> picMissResetEntry: profile [
 	"Clear the misses, state and missed classes of a profile, keeping its PIC"
 
 	1 to: self picMissEntryWords - 1 do: [ :i |
-		self picMissEntry: entry at: i put: 0 ]
+		self picMissEntry: profile at: i put: 0 ]
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
