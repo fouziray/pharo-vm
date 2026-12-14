@@ -12792,15 +12792,16 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 	(picMissProfiling and: [ picCounterPool ~= 0 ]) ifFalse: [
 		picMissProfiling := false.
 		^ 0 ].
-	bytes := self picMissTableDefaultEntries * self picMissEntryWords * objectMemory wordSize.
+	picMissTableEntries := self picMissTableDefaultEntries.
+	bytes := picMissTableEntries * self picMissEntryWords * objectMemory wordSize.
 	table := self
 		         cCode: [ self cCoerce: (self cCall: 'calloc' withArguments: { bytes. 1 }) to: #sqInt ]
 		         inSmalltalk: [ 0 ].
 	table = 0 ifTrue: [
 		picMissProfiling := false.
+		picMissTableEntries := 0.
 		^ 0 ].
 	picMissTable := table.
-	picMissTableEntries := self picMissTableDefaultEntries.
 	^ 0
 ]
 
@@ -13007,9 +13008,16 @@ Cogit >> picMissResetEntry: profile [
 
 { #category : 'in-line cacheing - miss profiling' }
 Cogit >> picMissTableDefaultEntries [
+	"Number of miss profiles (PICs that can be profiled between two compactions):
+	 PHARO_PIC_MISS_TABLE_ENTRIES if set (> 0), otherwise 4096"
 
-	<inline: true>
-	^ 4096
+	| n |
+	n := self
+		     cCode: '(getenv("PHARO_PIC_MISS_TABLE_ENTRIES") ? atoi(getenv("PHARO_PIC_MISS_TABLE_ENTRIES")) : 0)'
+		     inSmalltalk: [ 0 ].
+	^ n > 0
+		  ifTrue: [ n ]
+		  ifFalse: [ 4096 ]
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
