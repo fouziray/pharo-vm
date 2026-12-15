@@ -12380,11 +12380,12 @@ Cogit >> initializePICCounterPoolBelow: endAddress [
 	 With the environment variable PHARO_PIC_NO_REORDER set there is no pool: PICs keep the original
 	 order (newest case first), with the same PIC size and code (a control for benchmarks)."
 
-	| bytes pool limit |
+	| bytes pool limit blocks |
 	(self cCode: 'getenv("PHARO_PIC_NO_REORDER") != 0' inSmalltalk: [ false ]) ifTrue: [
 		self initializePICCounterPoolAt: 0 blocks: 0.
 		^ endAddress ].
-	bytes := self picCounterPoolDefaultBlocks * self picCounterBlockSize.
+	blocks := self picCounterPoolDefaultBlocks.
+	bytes := blocks * self picCounterBlockSize.
 	self
 		cCode: [
 			pool := self cCoerce: (self cCall: 'calloc' withArguments: { bytes. 1 }) to: #sqInt.
@@ -12394,7 +12395,7 @@ Cogit >> initializePICCounterPoolBelow: endAddress [
 			limit := pool ].
 	self
 		initializePICCounterPoolAt: pool
-		blocks: self picCounterPoolDefaultBlocks.
+		blocks: blocks.
 	^ limit
 ]
 
@@ -12494,10 +12495,16 @@ Cogit >> picCounterBlockSize [
 
 { #category : 'in-line cacheing - case ordering' }
 Cogit >> picCounterPoolDefaultBlocks [
-	"Number of PICs that can count at the same time, between two code compactions"
+	"Number of counter blocks (PICs that can count) between two code compactions:
+	 PHARO_PIC_COUNTER_BLOCKS if set (> 0), otherwise 4096"
 
-	<inline: true>
-	^ 4096
+	| n |
+	n := self
+		     cCode: '(getenv("PHARO_PIC_COUNTER_BLOCKS") ? atoi(getenv("PHARO_PIC_COUNTER_BLOCKS")) : 0)'
+		     inSmalltalk: [ 0 ].
+	^ n > 0
+		  ifTrue: [ n ]
+		  ifFalse: [ 4096 ]
 ]
 
 { #category : 'in-line cacheing - case ordering' }
