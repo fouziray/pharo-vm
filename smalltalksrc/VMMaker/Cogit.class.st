@@ -264,6 +264,13 @@ Class {
 		'picMissThreshold',
 		'picMissTable',
 		'picMissTableEntries',
+		'picMissStatNoted',
+		'picMissStatProfiles',
+		'picMissStatDecisions',
+		'picMissStatReplacements',
+		'picMissStatNoMethod',
+		'picMissStatNoEntry',
+		'picMissStatNoBlock',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
 		'lastSendTrampoline'
@@ -11466,6 +11473,8 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picMissProfiling := false.
 	picMissThreshold := 256.
 	picMissTable := picMissTableEntries := 0.
+	picMissStatNoted := picMissStatProfiles := picMissStatDecisions := picMissStatReplacements := 0.
+	picMissStatNoMethod := picMissStatNoEntry := picMissStatNoBlock := 0.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12573,7 +12582,7 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 	 counts; otherwise they jump directly to their targets and the PIC stops counting.
 	 If replaceCount >= 0 (miss profiling), the new case (newTag, newObjRef, newTarget) replaces the
 	 least hit of cases 2..N when it was missed more often (replaceCount) than that case was hit;
-	 otherwise it is dropped and the cases are only reordered.
+	 otherwise it is dropped and the cases are only reordered. Answer 1 if a case was replaced, else 0.
 	 Code zone writes must be enabled; the caller flushes the instruction cache (of the PIC and of
 	 the send site)."
 
@@ -12582,7 +12591,7 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 	<var: #objRefs declareC: 'sqInt objRefs[MaxPICCases]'>
 	<var: #targets declareC: 'sqInt targets[MaxPICCases]'>
 	<var: #counts declareC: 'sqInt counts[MaxPICCases]'>
-	| numCases count pc entryPoint stubIndex counterBlock target tags objRefs targets counts case1Target case1Count best swap |
+	| numCases count pc entryPoint stubIndex counterBlock target tags objRefs targets counts case1Target case1Count best swap replaced |
 	self cCode: [  ] inSmalltalk: [
 		tags := CArrayAccessor on: (Array new: MaxPICCases).
 		objRefs := CArrayAccessor on: (Array new: MaxPICCases).
@@ -12624,6 +12633,7 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 		targets at: count put: newTarget.
 		counts at: count put: 0.
 		count := count + 1 ].
+	replaced := 0.
 	(replaceCount >= 0 and: [ count > 0 ]) ifTrue: [
 		| least |
 		least := 0.
@@ -12633,7 +12643,8 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 			tags at: least put: newTag.
 			objRefs at: least put: newObjRef.
 			targets at: least put: newTarget.
-			counts at: least put: replaceCount ] ].
+			counts at: least put: replaceCount.
+			replaced := 1 ] ].
 
 	"Promote the most hit case to case 1. Only a case to a machine code method can take case 1
 	 (no objRef: case 1 jumps to the method like a monomorphic send)."
@@ -12702,7 +12713,7 @@ Cogit >> rewriteCasesOfPIC: aPIC adding: addCase tag: newTag objRef: newObjRef t
 		self
 			rewritePIC: aPIC
 			caseJumpTo: (self addressOfEndOfCase: count + 1 inPIC: aPIC) - picCaseSize ].
-	^ 0
+	^ replaced
 ]
 
 { #category : 'in-line cacheing - case ordering' }
@@ -12802,6 +12813,8 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 		picMissTableEntries := 0.
 		^ 0 ].
 	picMissTable := table.
+	(self cCode: 'getenv("PHARO_PIC_MISS_STATS") != 0' inSmalltalk: [ false ]) ifTrue: [
+		self cCode: 'atexit(printPICMissStatsAtExit)' ].
 	^ 0
 ]
 
@@ -12824,9 +12837,13 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	<var: #target type: #sqInt>
 	<var: #operand type: #sqInt>
 	| profile misses top count operand target |
+	picMissStatNoted := picMissStatNoted + 1.
 	profile := self picMissEntryFor: aPIC create: true.
-	profile = 0 ifTrue: [ ^ 0 ].
+	profile = 0 ifTrue: [
+		picMissStatNoEntry := picMissStatNoEntry + 1.
+		^ 0 ].
 	self picMissEntry: profile countTag: tag.
+	self picMissEntry: profile at: 5 put: (self picMissEntry: profile at: 5) + 1.
 	misses := (self picMissEntry: profile at: 1) + 1.
 	self picMissEntry: profile at: 1 put: misses.
 	misses < picMissThreshold ifTrue: [ ^ 0 ].
@@ -12834,7 +12851,11 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	(self picMissEntry: profile at: 2) = 0 ifTrue: [
 		"Frequent misses: count the hits of the cases for the next picMissThreshold misses"
 		self picMissResetEntry: profile.
-		picCounterPoolNext < picCounterPoolBlocks ifFalse: [ ^ 0 ].
+		picCounterPoolNext < picCounterPoolBlocks ifFalse: [
+			picMissStatNoBlock := picMissStatNoBlock + 1.
+			^ 0 ].
+		picMissStatProfiles := picMissStatProfiles + 1.
+		self picMissEntry: profile at: 3 put: (self picMissEntry: profile at: 3) + 1.
 		self
 			enableCodeZoneWriteDuring: [
 				self
@@ -12856,8 +12877,10 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	top := self picMissEntryTopTag: profile.
 	(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
 	count := self picMissEntry: profile countOf: tag.
+	picMissStatDecisions := picMissStatDecisions + 1.
 	methodOrNil isNil
 		ifTrue: [
+			picMissStatNoMethod := picMissStatNoMethod + 1.
 			operand := target := 0.
 			count := -1 ]
 		ifFalse: [
@@ -12871,15 +12894,17 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 					target := aPIC asInteger + self picInterpretAbortOffset ] ].
 	self
 		enableCodeZoneWriteDuring: [
-			self
-				rewriteCasesOfPIC: aPIC
-				adding: false
-				tag: tag
-				objRef: operand
-				target: target
-				counting: false
-				sendSite: sendSiteReturnAddress
-				replacingWithCount: count ]
+			(self
+				 rewriteCasesOfPIC: aPIC
+				 adding: false
+				 tag: tag
+				 objRef: operand
+				 target: target
+				 counting: false
+				 sendSite: sendSiteReturnAddress
+				 replacingWithCount: count) = 1 ifTrue: [
+				picMissStatReplacements := picMissStatReplacements + 1.
+				self picMissEntry: profile at: 4 put: (self picMissEntry: profile at: 4) + 1 ] ]
 		flushingCacheWith: [
 			self
 				flushICacheFrom: aPIC asUnsignedInteger
@@ -12917,7 +12942,8 @@ Cogit >> notePICMissOf: aPIC receiver: receiver sendSite: sendSiteReturnAddress 
 { #category : 'in-line cacheing - miss profiling' }
 Cogit >> picMissEntry: profile at: index [
 	"Word index of a miss profile: 0 the PIC, 1 misses, 2 state (0 stable, 1 profiling),
-	 3 + 2k the class tag of missed class k, 4 + 2k its misses (k < MaxPICCases)"
+	 3 profiling cycles, 4 replacements, 5 total misses (3..5 are kept by picMissResetEntry:, for the
+	 statistics), 6 + 2k the class tag of missed class k, 7 + 2k its misses (k < MaxPICCases)"
 
 	<inline: true>
 	^ objectMemory longAt: profile + (index * objectMemory wordSize)
@@ -12935,8 +12961,8 @@ Cogit >> picMissEntry: profile countOf: tag [
 	"Answer how many times class tag missed (0 if not recorded)"
 
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: profile at: 3 + (2 * k)) = tag ifTrue: [
-			^ self picMissEntry: profile at: 4 + (2 * k) ] ].
+		(self picMissEntry: profile at: 6 + (2 * k)) = tag ifTrue: [
+			^ self picMissEntry: profile at: 7 + (2 * k) ] ].
 	^ 0
 ]
 
@@ -12945,15 +12971,15 @@ Cogit >> picMissEntry: profile countTag: tag [
 	"Count a miss of class tag (only the first MaxPICCases missed classes are recorded)"
 
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: profile at: 3 + (2 * k)) = tag ifTrue: [
+		(self picMissEntry: profile at: 6 + (2 * k)) = tag ifTrue: [
 			self
 				picMissEntry: profile
-				at: 4 + (2 * k)
-				put: (self picMissEntry: profile at: 4 + (2 * k)) + 1.
+				at: 7 + (2 * k)
+				put: (self picMissEntry: profile at: 7 + (2 * k)) + 1.
 			^ 0 ].
-		(self picMissEntry: profile at: 3 + (2 * k)) = 0 ifTrue: [
-			self picMissEntry: profile at: 3 + (2 * k) put: tag.
-			self picMissEntry: profile at: 4 + (2 * k) put: 1.
+		(self picMissEntry: profile at: 6 + (2 * k)) = 0 ifTrue: [
+			self picMissEntry: profile at: 6 + (2 * k) put: tag.
+			self picMissEntry: profile at: 7 + (2 * k) put: 1.
 			^ 0 ] ].
 	^ 0
 ]
@@ -12985,9 +13011,9 @@ Cogit >> picMissEntryTopTag: profile [
 	| top topCount |
 	top := topCount := 0.
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: profile at: 4 + (2 * k)) > topCount ifTrue: [
-			topCount := self picMissEntry: profile at: 4 + (2 * k).
-			top := self picMissEntry: profile at: 3 + (2 * k) ] ].
+		(self picMissEntry: profile at: 7 + (2 * k)) > topCount ifTrue: [
+			topCount := self picMissEntry: profile at: 7 + (2 * k).
+			top := self picMissEntry: profile at: 6 + (2 * k) ] ].
 	^ top
 ]
 
@@ -12995,14 +13021,16 @@ Cogit >> picMissEntryTopTag: profile [
 Cogit >> picMissEntryWords [
 
 	<inline: true>
-	^ 3 + (2 * MaxPICCases)
+	^ 6 + (2 * MaxPICCases)
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
 Cogit >> picMissResetEntry: profile [
-	"Clear the misses, state and missed classes of a profile, keeping its PIC"
+	"Clear the misses, state and missed classes of a profile, keeping its PIC and its statistics"
 
-	1 to: self picMissEntryWords - 1 do: [ :i |
+	self picMissEntry: profile at: 1 put: 0.
+	self picMissEntry: profile at: 2 put: 0.
+	6 to: self picMissEntryWords - 1 do: [ :i |
 		self picMissEntry: profile at: i put: 0 ]
 ]
 
@@ -13029,4 +13057,46 @@ Cogit >> resetPICMissTable [
 	0 to: picMissTableEntries * self picMissEntryWords - 1 do: [ :i |
 		objectMemory longAt: picMissTable + (i * objectMemory wordSize) put: 0 ].
 	^ 0
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> printPICMissStatsAtExit [
+	"With PHARO_PIC_MISS_STATS set, print at exit (stdout) the miss-profiling counters and the 15 PICs
+	 that missed most, with their selector, number of cases, misses, profiling cycles and replacements"
+
+	<api>
+	<returnTypeC: #void>
+	| best bestMisses p |
+	coInterpreter
+		cr; print: 'PICMISS noted='; printNum: picMissStatNoted;
+		print: ' profiles='; printNum: picMissStatProfiles;
+		print: ' decisions='; printNum: picMissStatDecisions;
+		print: ' replacements='; printNum: picMissStatReplacements;
+		print: ' noMethod='; printNum: picMissStatNoMethod;
+		print: ' noEntry='; printNum: picMissStatNoEntry;
+		print: ' noBlock='; printNum: picMissStatNoBlock;
+		print: ' threshold='; printNum: picMissThreshold;
+		print: ' entries='; printNum: picMissTableEntries; cr.
+	picMissTable = 0 ifTrue: [ ^ self ].
+	1 to: 15 do: [ :rank |
+		best := 0.
+		bestMisses := 0.
+		0 to: picMissTableEntries - 1 do: [ :i |
+			p := picMissTable + (i * self picMissEntryWords * objectMemory wordSize).
+			((self picMissEntry: p at: 0) ~= 0 and: [ (self picMissEntry: p at: 5) > bestMisses ]) ifTrue: [
+				best := p.
+				bestMisses := self picMissEntry: p at: 5 ] ].
+		best ~= 0 ifTrue: [
+			coInterpreter
+				print: 'PICMISS top'; printNum: rank;
+				print: ' pic='; printHex: (self picMissEntry: best at: 0);
+				print: ' cases='; printNum: (self cCoerceSimple: (self picMissEntry: best at: 0) to: #'CogMethod *') picNumCases;
+				print: ' misses='; printNum: bestMisses;
+				print: ' cycles='; printNum: (self picMissEntry: best at: 3);
+				print: ' replacements='; printNum: (self picMissEntry: best at: 4);
+				print: ' selector='.
+			coInterpreter printStringOf: (self cCoerceSimple: (self picMissEntry: best at: 0) to: #'CogMethod *') selector.
+			coInterpreter cr.
+			"mark it printed"
+			self picMissEntry: best at: 5 put: 0 - bestMisses ] ]
 ]
