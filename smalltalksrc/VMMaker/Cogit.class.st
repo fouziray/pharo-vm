@@ -285,6 +285,9 @@ Class {
 		'picRLLastCompaction',
 		'picRLProfileCost',
 		'picRLFakeClock',
+		'picMissLookupState',
+		'picMissLookupReceiver',
+		'picMissLookupMethod',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
 		'lastSendTrampoline'
@@ -11501,9 +11504,11 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picRLTable := picRLDecisions := picRLLastCompaction := picRLFakeClock := 0.
 	picRLActions := 3.
 	picRLEpsilon := 10.
-	picRLUseCompaction := 1.
+	picRLUseCompaction := 0.
 	picRLSeed := 1.
 	picRLProfileCost := 64.
+	picMissLookupState := picMissLookupReceiver := 0.
+	picMissLookupMethod := nil.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12898,7 +12903,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	<var: #aPIC type: #'CogMethod *'>
 	<var: #target type: #sqInt>
 	<var: #operand type: #sqInt>
-	| profile misses top count operand target hits |
+	| profile misses top count operand target hits method |
 	picMissStatNoted := picMissStatNoted + 1.
 	profile := self picMissEntryFor: aPIC create: true.
 	profile = 0 ifTrue: [
@@ -12921,7 +12926,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 				 profile: profile
 				 misses: misses
 				 tag: tag
-				 method: methodOrNil
+				 method: (self picMissMethodFor: aPIC given: methodOrNil)
 				 sendSite: sendSiteReturnAddress) = 0 ifTrue: [ ^ 0 ]
 			"action profile: go on, start the counting window" ].
 		picMissPhases = 1 ifTrue: [
@@ -12974,19 +12979,20 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 				^ 1 ] ] ].
 	count := self picMissEntry: profile countOf: tag.
 	picMissStatDecisions := picMissStatDecisions + 1.
-	methodOrNil isNil
+	method := self picMissMethodFor: aPIC given: methodOrNil.
+	method isNil
 		ifTrue: [
 			picMissStatNoMethod := picMissStatNoMethod + 1.
 			operand := target := 0.
 			count := -1 ]
 		ifFalse: [
-			(coInterpreter methodHasCogMethod: methodOrNil)
+			(coInterpreter methodHasCogMethod: method)
 				ifTrue: [
 					operand := 0.
-					target := (coInterpreter cogMethodOf: methodOrNil) asInteger
+					target := (coInterpreter cogMethodOf: method) asInteger
 					          + cmNoCheckEntryOffset ]
 				ifFalse: [
-					operand := methodOrNil.
+					operand := method.
 					target := aPIC asInteger + self picInterpretAbortOffset ] ].
 	self
 		enableCodeZoneWriteDuring: [
@@ -13016,24 +13022,21 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 
 { #category : 'in-line cacheing - miss profiling' }
 Cogit >> notePICMissOf: aPIC receiver: receiver sendSite: sendSiteReturnAddress [
-	"receiver missed the full (frozen) PIC aPIC: look up its method and note the miss"
+	"receiver missed the full (frozen) PIC aPIC: note the miss. The method of receiver's class is only
+	 needed when a decision is taken (once per picMissThreshold misses or more), so it is looked up then
+	 (picMissMethodFor:given:), not on every miss: a full lookup per miss cost up to 12% (step 1)."
 
 	<var: #aPIC type: #'CogMethod *'>
-	| method errorSelector |
-	self
-		lookup: aPIC selector
-		for: receiver
-		methodAndErrorSelectorInto: [ :m :e |
-			method := m.
-			errorSelector := e ].
-	(errorSelector isNil and: [
-		 method notNil and: [ (objectMemory isYoung: method) not ] ]) ifFalse: [
-		method := nil ].
-	^ self
-		  notePICMiss: aPIC
-		  tag: (objectRepresentation inlineCacheTagForInstance: receiver)
-		  method: method
-		  sendSite: sendSiteReturnAddress
+	| answer |
+	picMissLookupState := 1.
+	picMissLookupReceiver := receiver.
+	answer := self
+		          notePICMiss: aPIC
+		          tag: (objectRepresentation inlineCacheTagForInstance: receiver)
+		          method: nil
+		          sendSite: sendSiteReturnAddress.
+	picMissLookupState := 0.
+	^ answer
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
@@ -13235,7 +13238,8 @@ Cogit >> initializePICRLFromEnvironment [
 	"Learning PIC policy (PHARO_PIC_RL=1, needs PHARO_PIC_MISS_PROFILE=1), see notePICRLDecision:...
 	 PHARO_PIC_RL_ACTIONS     3 (keep, replace, profile; default) or 2 (keep, replace: no profiling)
 	 PHARO_PIC_RL_EPSILON     % of random decisions (exploration), default 10
-	 PHARO_PIC_RL_COMPACTION  1 (default): a compaction in the last 100 ms is part of the state; 0: not
+	 PHARO_PIC_RL_COMPACTION  1: a compaction in the last 100 ms is part of the state; 0 (default): not
+	                          (the pilots showed no effect: the bit mostly marks start-up)
 	 PHARO_PIC_RL_SEED        seed of the random generator, default 1
 	 PHARO_PIC_RL_PROFILE_COST cost of the profile action, in 1/256 of the reward unit, default 64
 	 PHARO_PIC_RL_LOAD / PHARO_PIC_RL_SAVE  file of the learned table, read at start / written at exit
@@ -13247,8 +13251,8 @@ Cogit >> initializePICRLFromEnvironment [
 	picRLActions := n = 2 ifTrue: [ 2 ] ifFalse: [ 3 ].
 	n := self cCode: '(getenv("PHARO_PIC_RL_EPSILON") ? atoi(getenv("PHARO_PIC_RL_EPSILON")) : -1)' inSmalltalk: [ -1 ].
 	picRLEpsilon := (n between: 0 and: 100) ifTrue: [ n ] ifFalse: [ 10 ].
-	n := self cCode: '(getenv("PHARO_PIC_RL_COMPACTION") ? atoi(getenv("PHARO_PIC_RL_COMPACTION")) : 1)' inSmalltalk: [ 1 ].
-	picRLUseCompaction := n = 0 ifTrue: [ 0 ] ifFalse: [ 1 ].
+	n := self cCode: '(getenv("PHARO_PIC_RL_COMPACTION") ? atoi(getenv("PHARO_PIC_RL_COMPACTION")) : 0)' inSmalltalk: [ 0 ].
+	picRLUseCompaction := n = 1 ifTrue: [ 1 ] ifFalse: [ 0 ].
 	n := self cCode: '(getenv("PHARO_PIC_RL_SEED") ? atoi(getenv("PHARO_PIC_RL_SEED")) : 0)' inSmalltalk: [ 0 ].
 	picRLSeed := n > 0 ifTrue: [ n ] ifFalse: [ 1 ].
 	n := self cCode: '(getenv("PHARO_PIC_RL_PROFILE_COST") ? atoi(getenv("PHARO_PIC_RL_PROFILE_COST")) : -1)' inSmalltalk: [ -1 ].
@@ -13596,4 +13600,27 @@ Cogit >> picRLAtExit [
 	self picRLSettleAll.
 	self picRLSave.
 	self picRLTrace
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> picMissMethodFor: aPIC given: methodOrNil [
+	"The method of the class that missed: methodOrNil, or when the miss came from notePICMissOf:... the
+	 result of looking it up now (once per miss at most; nil if it cannot be a case)"
+
+	<var: #aPIC type: #'CogMethod *'>
+	| method errorSelector |
+	picMissLookupState = 0 ifTrue: [ ^ methodOrNil ].
+	picMissLookupState = 2 ifTrue: [ ^ picMissLookupMethod ].
+	self
+		lookup: aPIC selector
+		for: picMissLookupReceiver
+		methodAndErrorSelectorInto: [ :m :e |
+			method := m.
+			errorSelector := e ].
+	(errorSelector isNil and: [
+		 method notNil and: [ (objectMemory isYoung: method) not ] ]) ifFalse: [
+		method := nil ].
+	picMissLookupMethod := method.
+	picMissLookupState := 2.
+	^ method
 ]

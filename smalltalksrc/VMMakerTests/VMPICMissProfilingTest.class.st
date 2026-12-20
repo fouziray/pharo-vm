@@ -400,6 +400,7 @@ VMPICMissProfilingTest >> testRLStateUsesDistinctClassesDominanceAndCompactions 
 	self miss: pic with: 5 times: 1.
 	profile := cogit picMissEntryFor: pic create: false.
 	now := cogit instVarNamed: #picRLFakeClock.
+	cogit instVarNamed: #picRLUseCompaction put: 1.
 	"3 classes (1), none dominant (0), no compaction (0)"
 	self assert: (cogit picRLStateOf: profile misses: 3 now: now) equals: 4.
 	cogit instVarNamed: #picRLLastCompaction put: now.
