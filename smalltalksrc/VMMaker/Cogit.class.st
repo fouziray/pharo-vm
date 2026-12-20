@@ -271,6 +271,9 @@ Class {
 		'picMissStatNoMethod',
 		'picMissStatNoEntry',
 		'picMissStatNoBlock',
+		'picMissStatMegamorphic',
+		'picMissGiveUpCycles',
+		'picMissGiveUpPercent',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
 		'lastSendTrampoline'
@@ -3804,8 +3807,13 @@ Cogit >> cePICMiss: aPIC receiver: receiver [
 				patchToMegamorphicICFor: aPIC selector
 				numArgs: aPIC cmNumArgs
 				receiver: receiver].
-		picMissProfiling ifTrue: [
-			self notePICMissOf: aPIC receiver: receiver sendSite: callerReturnAddress ].
+		(picMissProfiling and: [
+			 (self notePICMissOf: aPIC receiver: receiver sendSite: callerReturnAddress) = 1 ]) ifTrue: [
+			"Miss profiling gave up on this PIC: megamorphic, as in the stock VM"
+			self
+				patchToMegamorphicICFor: aPIC selector
+				numArgs: aPIC cmNumArgs
+				receiver: receiver ].
 		^ coInterpreter ceSendFromInLineCacheMiss: aPIC ].
 
 	self
@@ -11475,6 +11483,8 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picMissTable := picMissTableEntries := 0.
 	picMissStatNoted := picMissStatProfiles := picMissStatDecisions := picMissStatReplacements := 0.
 	picMissStatNoMethod := picMissStatNoEntry := picMissStatNoBlock := 0.
+	picMissStatMegamorphic := picMissGiveUpCycles := 0.
+	picMissGiveUpPercent := 10.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12794,6 +12804,9 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 	 (PHARO_PIC_MISS_THRESHOLD, default 256) is profiled: its cases count their hits for the next
 	 picMissThreshold misses; then the most missed class replaces the least hit case if it was missed
 	 more often than that case was hit, the cases are ordered by count and the PIC stops counting.
+	 With PHARO_PIC_MEGA_CYCLES = K > 0, a PIC with K bad profiling windows (more than
+	 PHARO_PIC_MEGA_MISS_PERCENT %, default 10, of the window's sends missed) gives up: its send site
+	 becomes megamorphic, as in the stock VM (default K = 0: never).
 	 See notePICMiss:tag:method:sendSite:."
 
 	| n bytes table |
@@ -12806,6 +12819,16 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 	picMissThreshold := n > 0
 		                    ifTrue: [ n ]
 		                    ifFalse: [ 256 ].
+	n := self
+		     cCode: '(getenv("PHARO_PIC_MEGA_CYCLES") ? atoi(getenv("PHARO_PIC_MEGA_CYCLES")) : 0)'
+		     inSmalltalk: [ 0 ].
+	picMissGiveUpCycles := n max: 0.
+	n := self
+		     cCode: '(getenv("PHARO_PIC_MEGA_MISS_PERCENT") ? atoi(getenv("PHARO_PIC_MEGA_MISS_PERCENT")) : 0)'
+		     inSmalltalk: [ 0 ].
+	picMissGiveUpPercent := (n between: 1 and: 99)
+		                        ifTrue: [ n ]
+		                        ifFalse: [ 10 ].
 	picMissTable := picMissTableEntries := 0.
 	(picMissProfiling and: [ picCounterPool ~= 0 ]) ifFalse: [
 		picMissProfiling := false.
@@ -12838,17 +12861,21 @@ Cogit >> initializePICMissTableAt: address entries: numberOfEntries [
 Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturnAddress [
 	"A send of class tag missed the full PIC aPIC (methodOrNil is the method found for that class,
 	 nil if it cannot be a case). Count the miss; when aPIC misses often, profile it and then reorder
-	 it (see initializePICMissProfilingFromEnvironment). Answer 0."
+	 it (see initializePICMissProfilingFromEnvironment). Answer 0, or 1 when aPIC gives up: it missed
+	 too often in picMissGiveUpCycles profiling windows (more than picMissGiveUpPercent % of the sends of
+	 each window missed: its site sees more classes than a PIC holds and replacing one case per window
+	 does not help), so the caller makes its send site megamorphic. The profile then stays in state 2."
 
 	<var: #aPIC type: #'CogMethod *'>
 	<var: #target type: #sqInt>
 	<var: #operand type: #sqInt>
-	| profile misses top count operand target |
+	| profile misses top count operand target hits |
 	picMissStatNoted := picMissStatNoted + 1.
 	profile := self picMissEntryFor: aPIC create: true.
 	profile = 0 ifTrue: [
 		picMissStatNoEntry := picMissStatNoEntry + 1.
 		^ 0 ].
+	(self picMissEntry: profile at: 2) = 2 ifTrue: [ ^ 1 ].
 	self picMissEntry: profile countTag: tag.
 	self picMissEntry: profile at: 5 put: (self picMissEntry: profile at: 5) + 1.
 	misses := (self picMissEntry: profile at: 1) + 1.
@@ -12883,6 +12910,31 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	"Profiling done: decide on a miss of the most missed class (or after twice the window)"
 	top := self picMissEntryTopTag: profile.
 	(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
+	picMissGiveUpCycles > 0 ifTrue: [
+		"Bad window: more than picMissGiveUpPercent % of the sends of the window missed (the cases were hit
+		 less than (100 - p) / p times per miss). After picMissGiveUpCycles bad windows the PIC gives up."
+		hits := 0.
+		1 to: aPIC picNumCases do: [ :n | hits := hits + (self picCountOfCase: n inPIC: aPIC) ].
+		hits * picMissGiveUpPercent < (misses * (100 - picMissGiveUpPercent)) ifTrue: [
+			self picMissEntry: profile at: 6 put: (self picMissEntry: profile at: 6) + 1.
+			(self picMissEntry: profile at: 6) >= picMissGiveUpCycles ifTrue: [
+				picMissStatMegamorphic := picMissStatMegamorphic + 1.
+				self
+					enableCodeZoneWriteDuring: [
+						self
+							rewriteCasesOfPIC: aPIC
+							adding: false
+							tag: 0
+							objRef: 0
+							target: 0
+							counting: false
+							sendSite: 0 ]
+					flushingCacheWith: [
+						self
+							flushICacheFrom: aPIC asUnsignedInteger
+							to: aPIC asUnsignedInteger + picSize ].
+				self picMissEntry: profile at: 2 put: 2.
+				^ 1 ] ] ].
 	count := self picMissEntry: profile countOf: tag.
 	picMissStatDecisions := picMissStatDecisions + 1.
 	methodOrNil isNil
@@ -12949,8 +13001,9 @@ Cogit >> notePICMissOf: aPIC receiver: receiver sendSite: sendSiteReturnAddress 
 { #category : 'in-line cacheing - miss profiling' }
 Cogit >> picMissEntry: profile at: index [
 	"Word index of a miss profile: 0 the PIC, 1 misses, 2 state (0 stable, 1 profiling),
-	 3 profiling cycles, 4 replacements, 5 total misses (3..5 are kept by picMissResetEntry:, for the
-	 statistics), 6 + 2k the class tag of missed class k, 7 + 2k its misses (k < MaxPICCases)"
+	 (2 is set to 2 when the PIC gives up, see notePICMiss:tag:method:sendSite:),
+	 3 profiling cycles, 4 replacements, 5 total misses, 6 bad profiling windows (3..6 are kept by
+	 picMissResetEntry:), 7 + 2k the class tag of missed class k, 8 + 2k its misses (k < MaxPICCases)"
 
 	<inline: true>
 	^ objectMemory longAt: profile + (index * objectMemory wordSize)
@@ -12968,8 +13021,8 @@ Cogit >> picMissEntry: profile countOf: tag [
 	"Answer how many times class tag missed (0 if not recorded)"
 
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: profile at: 6 + (2 * k)) = tag ifTrue: [
-			^ self picMissEntry: profile at: 7 + (2 * k) ] ].
+		(self picMissEntry: profile at: 7 + (2 * k)) = tag ifTrue: [
+			^ self picMissEntry: profile at: 8 + (2 * k) ] ].
 	^ 0
 ]
 
@@ -12978,15 +13031,15 @@ Cogit >> picMissEntry: profile countTag: tag [
 	"Count a miss of class tag (only the first MaxPICCases missed classes are recorded)"
 
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: profile at: 6 + (2 * k)) = tag ifTrue: [
+		(self picMissEntry: profile at: 7 + (2 * k)) = tag ifTrue: [
 			self
 				picMissEntry: profile
-				at: 7 + (2 * k)
-				put: (self picMissEntry: profile at: 7 + (2 * k)) + 1.
+				at: 8 + (2 * k)
+				put: (self picMissEntry: profile at: 8 + (2 * k)) + 1.
 			^ 0 ].
-		(self picMissEntry: profile at: 6 + (2 * k)) = 0 ifTrue: [
-			self picMissEntry: profile at: 6 + (2 * k) put: tag.
-			self picMissEntry: profile at: 7 + (2 * k) put: 1.
+		(self picMissEntry: profile at: 7 + (2 * k)) = 0 ifTrue: [
+			self picMissEntry: profile at: 7 + (2 * k) put: tag.
+			self picMissEntry: profile at: 8 + (2 * k) put: 1.
 			^ 0 ] ].
 	^ 0
 ]
@@ -13018,9 +13071,9 @@ Cogit >> picMissEntryTopTag: profile [
 	| top topCount |
 	top := topCount := 0.
 	0 to: MaxPICCases - 1 do: [ :k |
-		(self picMissEntry: profile at: 7 + (2 * k)) > topCount ifTrue: [
-			topCount := self picMissEntry: profile at: 7 + (2 * k).
-			top := self picMissEntry: profile at: 6 + (2 * k) ] ].
+		(self picMissEntry: profile at: 8 + (2 * k)) > topCount ifTrue: [
+			topCount := self picMissEntry: profile at: 8 + (2 * k).
+			top := self picMissEntry: profile at: 7 + (2 * k) ] ].
 	^ top
 ]
 
@@ -13028,16 +13081,16 @@ Cogit >> picMissEntryTopTag: profile [
 Cogit >> picMissEntryWords [
 
 	<inline: true>
-	^ 6 + (2 * MaxPICCases)
+	^ 7 + (2 * MaxPICCases)
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
 Cogit >> picMissResetEntry: profile [
-	"Clear the misses, state and missed classes of a profile, keeping its PIC and its statistics"
+	"Clear the misses, state and missed classes of a profile, keeping its PIC, statistics and bad windows"
 
 	self picMissEntry: profile at: 1 put: 0.
 	self picMissEntry: profile at: 2 put: 0.
-	6 to: self picMissEntryWords - 1 do: [ :i |
+	7 to: self picMissEntryWords - 1 do: [ :i |
 		self picMissEntry: profile at: i put: 0 ]
 ]
 
@@ -13082,6 +13135,9 @@ Cogit >> printPICMissStatsAtExit [
 		print: ' noMethod='; printNum: picMissStatNoMethod;
 		print: ' noEntry='; printNum: picMissStatNoEntry;
 		print: ' noBlock='; printNum: picMissStatNoBlock;
+		print: ' megamorphic='; printNum: picMissStatMegamorphic;
+		print: ' giveUpCycles='; printNum: picMissGiveUpCycles;
+		print: ' giveUpPercent='; printNum: picMissGiveUpPercent;
 		print: ' threshold='; printNum: picMissThreshold;
 		print: ' entries='; printNum: picMissTableEntries; cr.
 	picMissTable = 0 ifTrue: [ ^ self ].

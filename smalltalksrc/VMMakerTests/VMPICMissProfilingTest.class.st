@@ -205,3 +205,54 @@ VMPICMissProfilingTest >> testSeldomMissedClassOnlyReordersTheCases [
 	self deny: (cogit picIsCounting: pic).
 	self assert: (self tagsInCheckOrder: pic) asArray equals: (self tags: #( 1 2 ))
 ]
+
+{ #category : 'tests' }
+VMPICMissProfilingTest >> testGivingUpIsOffByDefault [
+	"Without picMissGiveUpCycles a PIC whose misses dominate is profiled again and again, never given up"
+
+	| pic answers |
+	pic := self fullPIC.
+	answers := OrderedCollection new.
+	20 timesRepeat: [
+		3 to: 5 do: [ :k |
+			answers add: (cogit notePICMiss: pic tag: (picTypeTags at: k) method: (compiledMethods at: k) sendSite: 0) ] ].
+	self deny: (answers includes: 1)
+]
+
+{ #category : 'tests' }
+VMPICMissProfilingTest >> testPICGivesUpAfterBadWindows [
+	"Misses only (the cases are not hit while profiling): every window is bad, the PIC gives up after 2"
+
+	| pic answers profile |
+	cogit instVarNamed: #picMissGiveUpCycles put: 2.
+	pic := self fullPIC.
+	answers := OrderedCollection new.
+	20 timesRepeat: [
+		3 to: 5 do: [ :k |
+			answers add: (cogit notePICMiss: pic tag: (picTypeTags at: k) method: (compiledMethods at: k) sendSite: 0) ] ].
+	self assert: (answers includes: 1).
+	profile := cogit picMissEntryFor: pic create: false.
+	self assert: (cogit picMissEntry: profile at: 6) equals: 2.
+	self assert: (cogit picMissEntry: profile at: 2) equals: 2.
+	self deny: (cogit picIsCounting: pic).
+	"once given up, every miss answers 1"
+	self assert: (answers copyFrom: (answers indexOf: 1) to: answers size) asSet asArray equals: #( 1 )
+]
+
+{ #category : 'tests' }
+VMPICMissProfilingTest >> testPICWhoseCasesAreHitDoesNotGiveUp [
+	"In each profiling window the cases take more than 90% of the sends: the windows are good, the PIC
+	 never gives up"
+
+	| pic |
+	cogit instVarNamed: #picMissGiveUpCycles put: 1.
+	pic := self fullPIC.
+	3 timesRepeat: [
+		self miss: pic with: 3 times: 4. "frequent misses: the window starts"
+		self assert: (cogit picIsCounting: pic).
+		self hit: pic case: 1 times: 40.
+		self miss: pic with: 3 times: 4 "the window ends: decision" ].
+	self deny: (cogit picIsCounting: pic).
+	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 6) equals: 0.
+	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 3) equals: 3
+]
