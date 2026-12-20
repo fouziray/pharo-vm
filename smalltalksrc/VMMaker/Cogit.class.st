@@ -274,6 +274,7 @@ Class {
 		'picMissStatMegamorphic',
 		'picMissGiveUpCycles',
 		'picMissGiveUpPercent',
+		'picMissPhases',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
 		'lastSendTrampoline'
@@ -11485,6 +11486,7 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picMissStatNoMethod := picMissStatNoEntry := picMissStatNoBlock := 0.
 	picMissStatMegamorphic := picMissGiveUpCycles := 0.
 	picMissGiveUpPercent := 10.
+	picMissPhases := 3.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12807,6 +12809,8 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 	 With PHARO_PIC_MEGA_CYCLES = K > 0, a PIC with K bad profiling windows (more than
 	 PHARO_PIC_MEGA_MISS_PERCENT %, default 10, of the window's sends missed) gives up: its send site
 	 becomes megamorphic, as in the stock VM (default K = 0: never).
+	 PHARO_PIC_MISS_PHASES measures the cost of the phases: 1 = count the misses only (never profile),
+	 2 = also run the counting windows but decide nothing (the PIC just stops counting), 3 (default) = all.
 	 See notePICMiss:tag:method:sendSite:."
 
 	| n bytes table |
@@ -12823,6 +12827,12 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 		     cCode: '(getenv("PHARO_PIC_MEGA_CYCLES") ? atoi(getenv("PHARO_PIC_MEGA_CYCLES")) : 0)'
 		     inSmalltalk: [ 0 ].
 	picMissGiveUpCycles := n max: 0.
+	n := self
+		     cCode: '(getenv("PHARO_PIC_MISS_PHASES") ? atoi(getenv("PHARO_PIC_MISS_PHASES")) : 0)'
+		     inSmalltalk: [ 0 ].
+	picMissPhases := (n between: 1 and: 3)
+		                 ifTrue: [ n ]
+		                 ifFalse: [ 3 ].
 	n := self
 		     cCode: '(getenv("PHARO_PIC_MEGA_MISS_PERCENT") ? atoi(getenv("PHARO_PIC_MEGA_MISS_PERCENT")) : 0)'
 		     inSmalltalk: [ 0 ].
@@ -12883,6 +12893,10 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	misses < picMissThreshold ifTrue: [ ^ 0 ].
 
 	(self picMissEntry: profile at: 2) = 0 ifTrue: [
+		picMissPhases = 1 ifTrue: [
+			"Phase measurement: miss table only"
+			self picMissResetEntry: profile.
+			^ 0 ].
 		"Frequent misses: count the hits of the cases for the next picMissThreshold misses"
 		self picMissResetEntry: profile.
 		picCounterPoolNext < picCounterPoolBlocks ifFalse: [
@@ -12910,6 +12924,11 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	"Profiling done: decide on a miss of the most missed class (or after twice the window)"
 	top := self picMissEntryTopTag: profile.
 	(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
+	picMissPhases = 2 ifTrue: [
+		"Phase measurement: the window ends without a decision; the PIC only stops counting"
+		self picMissStopCounting: aPIC.
+		self picMissResetEntry: profile.
+		^ 0 ].
 	picMissGiveUpCycles > 0 ifTrue: [
 		"Bad window: more than picMissGiveUpPercent % of the sends of the window missed (the cases were hit
 		 less than (100 - p) / p times per miss). After picMissGiveUpCycles bad windows the PIC gives up."
@@ -12919,20 +12938,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 			self picMissEntry: profile at: 6 put: (self picMissEntry: profile at: 6) + 1.
 			(self picMissEntry: profile at: 6) >= picMissGiveUpCycles ifTrue: [
 				picMissStatMegamorphic := picMissStatMegamorphic + 1.
-				self
-					enableCodeZoneWriteDuring: [
-						self
-							rewriteCasesOfPIC: aPIC
-							adding: false
-							tag: 0
-							objRef: 0
-							target: 0
-							counting: false
-							sendSite: 0 ]
-					flushingCacheWith: [
-						self
-							flushICacheFrom: aPIC asUnsignedInteger
-							to: aPIC asUnsignedInteger + picSize ].
+				self picMissStopCounting: aPIC.
 				self picMissEntry: profile at: 2 put: 2.
 				^ 1 ] ] ].
 	count := self picMissEntry: profile countOf: tag.
@@ -13162,4 +13168,27 @@ Cogit >> printPICMissStatsAtExit [
 			coInterpreter cr.
 			"mark it printed"
 			self picMissEntry: best at: 5 put: 0 - bestMisses ] ]
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> picMissStopCounting: aPIC [
+	"Make aPIC stop counting, without replacing a case or changing case 1 (cases 2..N keep or take the
+	 order of their counts)"
+
+	<var: #aPIC type: #'CogMethod *'>
+	self
+		enableCodeZoneWriteDuring: [
+			self
+				rewriteCasesOfPIC: aPIC
+				adding: false
+				tag: 0
+				objRef: 0
+				target: 0
+				counting: false
+				sendSite: 0 ]
+		flushingCacheWith: [
+			self
+				flushICacheFrom: aPIC asUnsignedInteger
+				to: aPIC asUnsignedInteger + picSize ].
+	^ 0
 ]

@@ -256,3 +256,34 @@ VMPICMissProfilingTest >> testPICWhoseCasesAreHitDoesNotGiveUp [
 	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 6) equals: 0.
 	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 3) equals: 3
 ]
+
+{ #category : 'tests' }
+VMPICMissProfilingTest >> testPhase1OnlyCountsMisses [
+	"PHARO_PIC_MISS_PHASES = 1: frequent misses never start a counting window"
+
+	| pic |
+	cogit instVarNamed: #picMissPhases put: 1.
+	pic := self fullPIC.
+	self miss: pic with: 3 times: 20.
+	self deny: (cogit picIsCounting: pic).
+	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 3) equals: 0.
+	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 5) equals: 20
+]
+
+{ #category : 'tests' }
+VMPICMissProfilingTest >> testPhase2CountsButDoesNotReplace [
+	"PHARO_PIC_MISS_PHASES = 2: the window runs, then the PIC stops counting with the same classes"
+
+	| pic tagsBefore |
+	cogit instVarNamed: #picMissPhases put: 2.
+	pic := self fullPIC.
+	tagsBefore := (2 to: pic picNumCases) collect: [ :n | cogit picCaseTagAt: n inPIC: pic ].
+	self miss: pic with: 3 times: 4.
+	self assert: (cogit picIsCounting: pic).
+	self miss: pic with: 3 times: 4.
+	self deny: (cogit picIsCounting: pic).
+	self
+		assert: ((2 to: pic picNumCases) collect: [ :n | cogit picCaseTagAt: n inPIC: pic ]) asSet
+		equals: tagsBefore asSet.
+	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 4) equals: 0
+]
