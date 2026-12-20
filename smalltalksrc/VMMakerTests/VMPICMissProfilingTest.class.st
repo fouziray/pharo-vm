@@ -287,3 +287,148 @@ VMPICMissProfilingTest >> testPhase2CountsButDoesNotReplace [
 		equals: tagsBefore asSet.
 	self assert: (cogit picMissEntry: (cogit picMissEntryFor: pic create: false) at: 4) equals: 0
 ]
+
+{ #category : 'helpers - learning' }
+VMPICMissProfilingTest >> enableRL [
+	"The learner on, with 2 actions (keep, replace), no exploration and a clock the tests move"
+
+	| t |
+	t := self newOldSpaceObjectWithSlots: cogit picRLTableWords.
+	cogit initializePICRLTableAt: t + memory baseHeaderSize.
+	cogit instVarNamed: #picRLActions put: 2
+]
+
+{ #category : 'helpers - learning' }
+VMPICMissProfilingTest >> rlMiss: pic with: k times: n every: microseconds [
+	"n misses of class k, microseconds apart"
+
+	n timesRepeat: [
+		cogit instVarNamed: #picRLFakeClock put: (cogit instVarNamed: #picRLFakeClock) + microseconds.
+		cogit
+			notePICMiss: pic
+			tag: (picTypeTags at: k)
+			method: (compiledMethods at: k)
+			sendSite: 0 ]
+]
+
+{ #category : 'helpers - learning' }
+VMPICMissProfilingTest >> rlState [
+	"The state of a PIC missed by one class only, with no recent compaction: 1 class (0), dominant (2)"
+
+	^ 2
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLRewardsAnActionAfterWhichMissesSlowDown [
+
+	| pic |
+	self enableRL.
+	pic := self fullPIC.
+	self rlMiss: pic with: 3 times: 4 every: 10. "decision: untrained, so replace (the higher action)"
+	self assert: (cogit picRLChosen: 1) equals: 1.
+	self assert: (cogit picRLUpdatesOf: self rlState action: 1) equals: 0.
+	self rlMiss: pic with: 3 times: 4 every: 1000. "the next misses take 100 times longer"
+	self assert: (cogit picRLUpdatesOf: self rlState action: 1) equals: 1.
+	self assert: (cogit picRLValueOf: self rlState action: 1) > 0
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLPenalizesAnActionAfterWhichMissesSpeedUp [
+
+	| pic |
+	self enableRL.
+	pic := self fullPIC.
+	self rlMiss: pic with: 3 times: 4 every: 1000.
+	self rlMiss: pic with: 3 times: 4 every: 1. "the next misses come 1000 times faster"
+	self assert: (cogit picRLUpdatesOf: self rlState action: 1) equals: 1.
+	self assert: (cogit picRLValueOf: self rlState action: 1) < 0
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLChoosesTheActionOfHighestValue [
+
+	| pic before |
+	self enableRL.
+	cogit picRLValueOf: self rlState action: 0 put: 500.
+	pic := self fullPIC.
+	before := self tagsInCheckOrder: pic.
+	self rlMiss: pic with: 3 times: 4 every: 10.
+	self assert: (cogit picRLChosen: 0) equals: 1.
+	self assert: (cogit picRLChosen: 1) equals: 0.
+	self assert: (self tagsInCheckOrder: pic) equals: before.
+	self deny: (cogit picIsCounting: pic)
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLProfileActionStartsTheCountingWindow [
+
+	| pic |
+	self enableRL.
+	cogit instVarNamed: #picRLActions put: 3.
+	pic := self fullPIC.
+	self rlMiss: pic with: 3 times: 4 every: 10. "untrained: profile (the highest action)"
+	self assert: (cogit picRLChosen: 2) equals: 1.
+	self assert: (cogit picIsCounting: pic)
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLCompactionSettlesOnlyVisibleImprovements [
+
+	| pic |
+	self enableRL.
+	pic := self fullPIC.
+	self rlMiss: pic with: 3 times: 4 every: 10.
+	cogit instVarNamed: #picRLFakeClock put: (cogit instVarNamed: #picRLFakeClock) + 5.
+	cogit resetPICMissTable. "too early to tell: dropped"
+	self assert: (cogit picRLUpdatesOf: self rlState action: 1) equals: 0.
+	pic := self fullPIC.
+	self rlMiss: pic with: 3 times: 4 every: 10.
+	cogit instVarNamed: #picRLFakeClock put: (cogit instVarNamed: #picRLFakeClock) + 100000.
+	cogit resetPICMissTable. "no miss for a long time: counted"
+	self assert: (cogit picRLUpdatesOf: self rlState action: 1) equals: 1.
+	self assert: (cogit picRLValueOf: self rlState action: 1) > 0
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLStateUsesDistinctClassesDominanceAndCompactions [
+
+	| pic profile now |
+	self enableRL.
+	pic := self fullPIC.
+	self miss: pic with: 3 times: 1.
+	self miss: pic with: 4 times: 1.
+	self miss: pic with: 5 times: 1.
+	profile := cogit picMissEntryFor: pic create: false.
+	now := cogit instVarNamed: #picRLFakeClock.
+	"3 classes (1), none dominant (0), no compaction (0)"
+	self assert: (cogit picRLStateOf: profile misses: 3 now: now) equals: 4.
+	cogit instVarNamed: #picRLLastCompaction put: now.
+	self assert: (cogit picRLStateOf: profile misses: 3 now: now + 10) equals: 5.
+	cogit instVarNamed: #picRLUseCompaction put: 0.
+	self assert: (cogit picRLStateOf: profile misses: 3 now: now + 10) equals: 4
+]
+
+{ #category : 'tests - learning' }
+VMPICMissProfilingTest >> testRLPolicyChangesWithExperience [
+	"A made-up program in which replacing makes the next misses come 8 times faster, and keeping leaves
+	 their pace. Untrained, the learner replaces (the higher action); from the rewards (and 30% random
+	 decisions) it learns that keeping is better, and then keeps."
+
+	| pic gap replaced chosenBefore |
+	self enableRL.
+	cogit instVarNamed: #picRLEpsilon put: 30.
+	cogit instVarNamed: #picRLSeed put: 7.
+	pic := self fullPIC.
+	gap := 80.
+	self assert: (cogit picRLChoose: self rlState) equals: 1.
+	60 timesRepeat: [
+		chosenBefore := cogit picRLChosen: 1.
+		self rlMiss: pic with: 3 times: 4 every: gap.
+		replaced := (cogit picRLChosen: 1) > chosenBefore.
+		gap := replaced ifTrue: [ 10 ] ifFalse: [ 80 ] ].
+	self assert: (cogit picRLUpdatesOf: self rlState action: 0) > 0.
+	self assert: (cogit picRLUpdatesOf: self rlState action: 1) > 0.
+	self assert: (cogit picRLValueOf: self rlState action: 0) > (cogit picRLValueOf: self rlState action: 1).
+	cogit instVarNamed: #picRLEpsilon put: 0.
+	self assert: (cogit picRLChoose: self rlState) equals: 0
+]
