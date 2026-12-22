@@ -285,6 +285,9 @@ Class {
 		'picRLLastCompaction',
 		'picRLProfileCost',
 		'picRLHitCost',
+		'picRLBackoff',
+		'picMissWindowMin',
+		'picMissWindowMax',
 		'picRLFakeClock',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
@@ -11506,6 +11509,9 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picRLSeed := 1.
 	picRLProfileCost := 64.
 	picRLHitCost := 0.
+	picRLBackoff := false.
+	picMissWindowMin := 64.
+	picMissWindowMax := 4096.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12900,7 +12906,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	<var: #aPIC type: #'CogMethod *'>
 	<var: #target type: #sqInt>
 	<var: #operand type: #sqInt>
-	| profile misses top count operand target hits |
+	| profile misses top count operand target hits window |
 	picMissStatNoted := picMissStatNoted + 1.
 	profile := self picMissEntryFor: aPIC create: true.
 	profile = 0 ifTrue: [
@@ -12911,13 +12917,14 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	self picMissEntry: profile at: 5 put: (self picMissEntry: profile at: 5) + 1.
 	misses := (self picMissEntry: profile at: 1) + 1.
 	self picMissEntry: profile at: 1 put: misses.
-	misses < picMissThreshold ifTrue: [ ^ 0 ].
+	window := self picMissWindowOf: profile.
+	misses < window ifTrue: [ ^ 0 ].
 
 	(self picMissEntry: profile at: 2) = 0 ifTrue: [
 		picRL ifTrue: [
 			"The learner decides, on a miss of the most missed class (or after twice the threshold)"
 			top := self picMissEntryTopTag: profile.
-			(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
+			(tag = top or: [ misses >= (2 * window) ]) ifFalse: [ ^ 0 ].
 			(self
 				 notePICRLDecision: aPIC
 				 profile: profile
@@ -12930,7 +12937,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 			"Phase measurement: miss table only"
 			self picMissResetEntry: profile.
 			^ 0 ].
-		"Frequent misses: count the hits of the cases for the next picMissThreshold misses"
+		"Frequent misses: count the hits of the cases for the next window misses"
 		self picMissResetEntry: profile.
 		picCounterPoolNext < picCounterPoolBlocks ifFalse: [
 			picMissStatNoBlock := picMissStatNoBlock + 1.
@@ -12956,7 +12963,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 
 	"Profiling done: decide on a miss of the most missed class (or after twice the window)"
 	top := self picMissEntryTopTag: profile.
-	(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
+	(tag = top or: [ misses >= (2 * window) ]) ifFalse: [ ^ 0 ].
 	(picRL and: [ picRLHitCost > 0 ]) ifTrue: [ self picRLChargeHits: aPIC profile: profile misses: misses ].
 	picMissPhases = 2 ifTrue: [
 		"Phase measurement: the window ends without a decision; the PIC only stops counting"
@@ -13046,7 +13053,9 @@ Cogit >> picMissEntry: profile at: index [
 	 3 profiling cycles, 4 replacements, 5 total misses, 6 bad profiling windows, then for the learner
 	 (see notePICRLDecision:...): 7 pending action + 1 (0: none), 8 its state, 9 its time, 10 the time
 	 the misses before it took, 11 when the current misses started (3..11 are kept by picMissResetEntry:),
-	 12 + 2k the class tag of missed class k, 13 + 2k its misses (k < MaxPICCases)"
+	 12 + 2k the class tag of missed class k, 13 + 2k its misses (k < MaxPICCases), then (kept by
+	 picMissResetEntry:) picMissWindowIndex the PIC's miss window (0: picMissThreshold, see
+	 PHARO_PIC_RL_BACKOFF) and picMissWindowIndex + 1 the misses the time of word 10 is for"
 
 	<inline: true>
 	^ objectMemory longAt: profile + (index * objectMemory wordSize)
@@ -13125,7 +13134,43 @@ Cogit >> picMissEntryTopTag: profile [
 Cogit >> picMissEntryWords [
 
 	<inline: true>
+	^ 14 + (2 * MaxPICCases)
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> picMissWindowIndex [
+
+	<inline: true>
 	^ 12 + (2 * MaxPICCases)
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> picMissWindowOf: profile [
+	"Answer the miss window of a profile: misses before a decision, and length of a counting window"
+
+	<inline: true>
+	| w |
+	w := self picMissEntry: profile at: self picMissWindowIndex.
+	^ w = 0
+		  ifTrue: [ picMissThreshold ]
+		  ifFalse: [ w ]
+]
+
+{ #category : 'in-line cacheing - learning' }
+Cogit >> picMissWindowMean [
+	"Answer the mean miss window of the live profiles (0 if none), for the exit report"
+
+	| slot sum live |
+	sum := live := 0.
+	picMissTable = 0 ifTrue: [ ^ 0 ].
+	0 to: picMissTableEntries - 1 do: [ :i |
+		slot := picMissTable + (i * self picMissEntryWords * objectMemory wordSize).
+		(self picMissEntry: slot at: 0) ~= 0 ifTrue: [
+			sum := sum + (self picMissWindowOf: slot).
+			live := live + 1 ] ].
+	^ live = 0
+		  ifTrue: [ 0 ]
+		  ifFalse: [ sum // live ]
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
@@ -13134,7 +13179,7 @@ Cogit >> picMissResetEntry: profile [
 
 	self picMissEntry: profile at: 1 put: 0.
 	self picMissEntry: profile at: 2 put: 0.
-	12 to: self picMissEntryWords - 1 do: [ :i |
+	12 to: self picMissWindowIndex - 1 do: [ :i |
 		self picMissEntry: profile at: i put: 0 ].
 	picRL ifTrue: [ self picMissEntry: profile at: 11 put: self picRLNow ]
 ]
@@ -13185,6 +13230,8 @@ Cogit >> printPICMissStatsAtExit [
 		print: ' giveUpCycles='; printNum: picMissGiveUpCycles;
 		print: ' giveUpPercent='; printNum: picMissGiveUpPercent;
 		print: ' threshold='; printNum: picMissThreshold;
+		print: ' backoff='; printNum: (picRLBackoff ifTrue: [ 1 ] ifFalse: [ 0 ]);
+		print: ' meanWindow='; printNum: self picMissWindowMean;
 		print: ' entries='; printNum: picMissTableEntries; cr.
 	picMissTable = 0 ifTrue: [ ^ self ].
 	1 to: 15 do: [ :rank |
@@ -13203,6 +13250,7 @@ Cogit >> printPICMissStatsAtExit [
 				print: ' misses='; printNum: bestMisses;
 				print: ' cycles='; printNum: (self picMissEntry: best at: 3);
 				print: ' replacements='; printNum: (self picMissEntry: best at: 4);
+				print: ' window='; printNum: (self picMissWindowOf: best);
 				print: ' selector='.
 			coInterpreter printStringOf: (self cCoerceSimple: (self picMissEntry: best at: 0) to: #'CogMethod *') selector.
 			coInterpreter cr.
@@ -13244,6 +13292,11 @@ Cogit >> initializePICRLFromEnvironment [
 	 PHARO_PIC_RL_HIT_COST    cost of one hit counted during a profile window, in 1/1000 of the cost of a
 	                          miss (default 0: not charged). The profile's reward then loses
 	                          log2(1 + hits x cost / 1000 / misses of the window), see picRLChargeHits:...
+	 PHARO_PIC_RL_BACKOFF     1: each PIC has its own miss window (initially PHARO_PIC_MISS_THRESHOLD): it
+	                          doubles after a decision that did not pay (reward <= 0) and halves after a
+	                          clear gain (reward > 32, about 9 % fewer misses per unit of time), within
+	                          PHARO_PIC_WINDOW_MIN (default 64) and PHARO_PIC_WINDOW_MAX (default 4096).
+	                          The reward then compares the time per miss (see picRLSettle:...)
 	 PHARO_PIC_RL_LOAD / PHARO_PIC_RL_SAVE  file of the learned table, read at start / written at exit
 	 PHARO_PIC_RL_TRACE       file to which the table is appended every 256 decisions and at exit"
 
@@ -13261,6 +13314,12 @@ Cogit >> initializePICRLFromEnvironment [
 	picRLProfileCost := n >= 0 ifTrue: [ n ] ifFalse: [ 64 ].
 	n := self cCode: '(getenv("PHARO_PIC_RL_HIT_COST") ? atoi(getenv("PHARO_PIC_RL_HIT_COST")) : 0)' inSmalltalk: [ 0 ].
 	picRLHitCost := n max: 0.
+	picRLBackoff := self cCode: 'getenv("PHARO_PIC_RL_BACKOFF") != 0' inSmalltalk: [ false ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_MIN") ? atoi(getenv("PHARO_PIC_WINDOW_MIN")) : 0)' inSmalltalk: [ 0 ].
+	n > 0 ifTrue: [ picMissWindowMin := n ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_MAX") ? atoi(getenv("PHARO_PIC_WINDOW_MAX")) : 0)' inSmalltalk: [ 0 ].
+	n > 0 ifTrue: [ picMissWindowMax := n ].
+	picMissWindowMax := picMissWindowMax max: picMissWindowMin.
 	table := self
 		         cCode: [ self cCoerce: (self cCall: 'calloc' withArguments: { self picRLTableWords * objectMemory wordSize. 1 }) to: #sqInt ]
 		         inSmalltalk: [ 0 ].
@@ -13458,7 +13517,7 @@ Cogit >> picRLSettle: profile now: now final: final [
 	 for a profile action. final (the profile is about to be forgotten, at a compaction or at exit):
 	 the misses after it are not all there, so only an improvement already visible is counted."
 
-	| pending action state before after reward |
+	| pending action state before after reward window |
 	pending := self picMissEntry: profile at: 7.
 	pending = 0 ifTrue: [ ^ 0 ].
 	self picMissEntry: profile at: 7 put: 0.
@@ -13469,9 +13528,26 @@ Cogit >> picRLSettle: profile now: now final: final [
 	(final and: [ after < before ]) ifTrue: [ ^ 0 ].
 	"log2(after / before) in 1/256 units, with its fraction (it was floor(log2 after) - floor(log2 before):
 	 a gain of 1.5x scored 0 or 1 depending on where the two times fell)"
-	reward := ((self picRLLog2Fixed: after) - (self picRLLog2Fixed: before) max: -1024) min: 1024.
+	picRLBackoff
+		ifTrue: [
+			"Windows differ in length: compare the time per miss, log2(after / misses after) - log2(before /
+			 misses before) (word 1 counts the misses since word 9's time)"
+			reward := (self picRLLog2Fixed: after)
+			          - (self picRLLog2Fixed: ((self picMissEntry: profile at: 1) max: 1))
+			          - (self picRLLog2Fixed: before)
+			          + (self picRLLog2Fixed: ((self picMissEntry: profile at: self picMissWindowIndex + 1) max: 1)).
+			reward := (reward max: -1024) min: 1024 ]
+		ifFalse: [
+			reward := ((self picRLLog2Fixed: after) - (self picRLLog2Fixed: before) max: -1024) min: 1024 ].
 	action = 2 ifTrue: [ reward := reward - picRLProfileCost ].
 	self picRLReward: reward state: state action: action.
+	(picRLBackoff and: [ final not ]) ifTrue: [
+		"Back off: decide less often where decisions do not pay, more often after a clear gain"
+		window := self picMissWindowOf: profile.
+		reward <= 0
+			ifTrue: [ window := window * 2 min: picMissWindowMax ]
+			ifFalse: [ reward > 32 ifTrue: [ window := window // 2 max: picMissWindowMin ] ].
+		self picMissEntry: profile at: self picMissWindowIndex put: window ].
 	^ 0
 ]
 
@@ -13513,6 +13589,7 @@ Cogit >> notePICRLDecision: aPIC profile: profile misses: misses tag: tag method
 	self picMissEntry: profile at: 8 put: state.
 	self picMissEntry: profile at: 9 put: now.
 	self picMissEntry: profile at: 10 put: (now - (self picMissEntry: profile at: 11) max: 1).
+	self picMissEntry: profile at: self picMissWindowIndex + 1 put: misses.
 	(picRLDecisions bitAnd: 255) = 0 ifTrue: [ self picRLTrace ].
 	action = 2 ifTrue: [ ^ 1 ].
 	(action = 1 and: [ methodOrNil notNil ]) ifTrue: [
