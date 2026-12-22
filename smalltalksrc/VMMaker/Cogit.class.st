@@ -284,6 +284,7 @@ Class {
 		'picRLDecisions',
 		'picRLLastCompaction',
 		'picRLProfileCost',
+		'picRLHitCost',
 		'picRLFakeClock',
 		'cePICMissTrampoline',
 		'firstSendTrampoline',
@@ -11504,6 +11505,7 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picRLUseCompaction := 1.
 	picRLSeed := 1.
 	picRLProfileCost := 64.
+	picRLHitCost := 0.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
 	simulatedVariableSetters := Dictionary new.
@@ -12955,6 +12957,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	"Profiling done: decide on a miss of the most missed class (or after twice the window)"
 	top := self picMissEntryTopTag: profile.
 	(tag = top or: [ misses >= (2 * picMissThreshold) ]) ifFalse: [ ^ 0 ].
+	(picRL and: [ picRLHitCost > 0 ]) ifTrue: [ self picRLChargeHits: aPIC profile: profile misses: misses ].
 	picMissPhases = 2 ifTrue: [
 		"Phase measurement: the window ends without a decision; the PIC only stops counting"
 		self picMissStopCounting: aPIC.
@@ -13238,6 +13241,9 @@ Cogit >> initializePICRLFromEnvironment [
 	 PHARO_PIC_RL_COMPACTION  1 (default): a compaction in the last 100 ms is part of the state; 0: not
 	 PHARO_PIC_RL_SEED        seed of the random generator, default 1
 	 PHARO_PIC_RL_PROFILE_COST cost of the profile action, in 1/256 of the reward unit, default 64
+	 PHARO_PIC_RL_HIT_COST    cost of one hit counted during a profile window, in 1/1000 of the cost of a
+	                          miss (default 0: not charged). The profile's reward then loses
+	                          log2(1 + hits x cost / 1000 / misses of the window), see picRLChargeHits:...
 	 PHARO_PIC_RL_LOAD / PHARO_PIC_RL_SAVE  file of the learned table, read at start / written at exit
 	 PHARO_PIC_RL_TRACE       file to which the table is appended every 256 decisions and at exit"
 
@@ -13253,6 +13259,8 @@ Cogit >> initializePICRLFromEnvironment [
 	picRLSeed := n > 0 ifTrue: [ n ] ifFalse: [ 1 ].
 	n := self cCode: '(getenv("PHARO_PIC_RL_PROFILE_COST") ? atoi(getenv("PHARO_PIC_RL_PROFILE_COST")) : -1)' inSmalltalk: [ -1 ].
 	picRLProfileCost := n >= 0 ifTrue: [ n ] ifFalse: [ 64 ].
+	n := self cCode: '(getenv("PHARO_PIC_RL_HIT_COST") ? atoi(getenv("PHARO_PIC_RL_HIT_COST")) : 0)' inSmalltalk: [ 0 ].
+	picRLHitCost := n max: 0.
 	table := self
 		         cCode: [ self cCoerce: (self cCall: 'calloc' withArguments: { self picRLTableWords * objectMemory wordSize. 1 }) to: #sqInt ]
 		         inSmalltalk: [ 0 ].
@@ -13341,6 +13349,26 @@ Cogit >> picRLNow [
 ]
 
 { #category : 'in-line cacheing - learning' }
+Cogit >> picRLLog2Fixed: value [
+	"256 * log2(value) for value >= 1, to about 1/256: integer part from the highest bit, then 8 bits
+	 of fraction by squaring the mantissa (16-bit fixed point in [1, 2))"
+
+	| n m f |
+	n := self picRLLog2: (value max: 1).
+	m := n >= 16
+		     ifTrue: [ (value max: 1) >> (n - 16) ]
+		     ifFalse: [ (value max: 1) << (16 - n) ].
+	f := 0.
+	1 to: 8 do: [ :i |
+		m := m * m >> 16.
+		f := f << 1.
+		m >= 131072 ifTrue: [
+			m := m >> 1.
+			f := f + 1 ] ].
+	^ n * 256 + f
+]
+
+{ #category : 'in-line cacheing - learning' }
 Cogit >> picRLLog2: value [
 	"floor(log2(value)) for value >= 1"
 
@@ -13426,7 +13454,7 @@ Cogit >> picRLReward: reward state: state action: action [
 { #category : 'in-line cacheing - learning' }
 Cogit >> picRLSettle: profile now: now final: final [
 	"Reward the pending action of profile: how much longer the misses that followed it took than the
-	 misses before it (log2 of the ratio, at most 4 either way, in 1/256 units), minus picRLProfileCost
+	 misses before it (log2 of the ratio with its fraction, at most 4 either way, in 1/256 units), minus picRLProfileCost
 	 for a profile action. final (the profile is about to be forgotten, at a compaction or at exit):
 	 the misses after it are not all there, so only an improvement already visible is counted."
 
@@ -13439,8 +13467,9 @@ Cogit >> picRLSettle: profile now: now final: final [
 	before := (self picMissEntry: profile at: 10) max: 1.
 	after := (now - (self picMissEntry: profile at: 9)) max: 1.
 	(final and: [ after < before ]) ifTrue: [ ^ 0 ].
-	reward := ((self picRLLog2: after) - (self picRLLog2: before) max: -4) min: 4.
-	reward := reward * 256.
+	"log2(after / before) in 1/256 units, with its fraction (it was floor(log2 after) - floor(log2 before):
+	 a gain of 1.5x scored 0 or 1 depending on where the two times fell)"
+	reward := ((self picRLLog2Fixed: after) - (self picRLLog2Fixed: before) max: -1024) min: 1024.
 	action = 2 ifTrue: [ reward := reward - picRLProfileCost ].
 	self picRLReward: reward state: state action: action.
 	^ 0
@@ -13515,6 +13544,25 @@ Cogit >> notePICRLDecision: aPIC profile: profile misses: misses tag: tag method
 						flushICacheFrom: sendSiteReturnAddress asUnsignedInteger - 32
 						to: sendSiteReturnAddress asUnsignedInteger ] ] ].
 	self picMissResetEntry: profile.
+	^ 0
+]
+
+{ #category : 'in-line cacheing - learning' }
+Cogit >> picRLChargeHits: aPIC profile: profile misses: misses [
+	"End of the counting window of a profile action: charge the hits it counted. A counted hit costs
+	 picRLHitCost / 1000 of a miss, so the window cost (misses + hits x c) instead of misses, a factor
+	 1 + hits x c / misses: the time of the misses before the action (entry 10) is multiplied by it, and
+	 the reward, log2(after / before), loses log2 of it."
+
+	<var: #aPIC type: #'CogMethod *'>
+	| hits x before |
+	(self picMissEntry: profile at: 7) = 3 ifFalse: [ ^ 0 ].
+	hits := 0.
+	1 to: aPIC picNumCases do: [ :n | hits := hits + (self picCountOfCase: n inPIC: aPIC) ].
+	"x = hits x c / misses, in 1/256 (at most 2^20, a factor of 4096)"
+	x := (hits * picRLHitCost * 256 // ((misses max: 1) * 1000)) min: 1048576.
+	before := self picMissEntry: profile at: 10.
+	self picMissEntry: profile at: 10 put: before + (before * x >> 8).
 	^ 0
 ]
 
