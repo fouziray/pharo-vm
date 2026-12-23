@@ -286,6 +286,24 @@ Class {
 		'picRLProfileCost',
 		'picRLHitCost',
 		'picRLWindowAction',
+		'picWinSearch',
+		'picWinVerbose',
+		'picWinEpochLen',
+		'picWinEpochStart',
+		'picWinEpochMisses',
+		'picWinPhase',
+		'picWinPairs',
+		'picWinMargin',
+		'picWinBase',
+		'picWinProbe',
+		'picWinDir',
+		'picWinSumA',
+		'picWinSumB',
+		'picWinMoves',
+		'picWinTurns',
+		'picWinMin',
+		'picWinMax',
+		'picWinT0',
 		'picRLWindowLarge',
 		'picRLFakeClock',
 		'picMissLookupState',
@@ -11514,6 +11532,15 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picMissLookupMethod := nil.
 	picRLHitCost := 0.
 	picRLWindowAction := false.
+	picWinSearch := picWinVerbose := false.
+	picWinEpochStart := picWinEpochMisses := picWinPhase := picWinSumA := picWinSumB := picWinMoves := picWinTurns := picWinT0 := 0.
+	picWinEpochLen := 20000.
+	picWinPairs := 2.
+	picWinMargin := 2.
+	picWinBase := picWinProbe := 256.
+	picWinDir := -1.
+	picWinMin := 2.
+	picWinMax := 65536.
 	picRLWindowLarge := 1024.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
@@ -12884,6 +12911,7 @@ Cogit >> initializePICMissProfilingFromEnvironment [
 	picMissTable := table.
 	(self cCode: 'getenv("PHARO_PIC_MISS_STATS") != 0' inSmalltalk: [ false ]) ifTrue: [
 		self cCode: 'atexit(printPICMissStatsAtExit)' ].
+	self initializePICWindowSearchFromEnvironment.
 	self initializePICRLFromEnvironment.
 	^ 0
 ]
@@ -12911,6 +12939,7 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 	<var: #operand type: #sqInt>
 	| profile misses top count operand target hits method window |
 	picMissStatNoted := picMissStatNoted + 1.
+	picWinSearch ifTrue: [ self picWinSearchTick ].
 	profile := self picMissEntryFor: aPIC create: true.
 	profile = 0 ifTrue: [
 		picMissStatNoEntry := picMissStatNoEntry + 1.
@@ -13195,6 +13224,118 @@ Cogit >> resetPICMissTable [
 ]
 
 { #category : 'in-line cacheing - miss profiling' }
+Cogit >> initializePICWindowSearchFromEnvironment [
+	"Window search during the run (PHARO_PIC_WINDOW_SEARCH=1, with miss profiling and/or the learner): one
+	 window for the whole program (picMissThreshold: misses before a decision and length of a counting
+	 window), searched by noisy bisection in powers of 2. Time is cut into epochs of
+	 PHARO_PIC_WINDOW_EPOCH_MS (default 20) ms; the program's miss rate (misses per second) is measured in
+	 epochs A (current window) and B (probe: half or double it), in the order A B A B A
+	 (PHARO_PIC_WINDOW_PAIRS = 2 pairs): the A epochs on both sides of each B cancel the trend of the
+	 run. If B missed at least PHARO_PIC_WINDOW_MARGIN % (default 2) less than A, the window moves to B
+	 and keeps going the same way; otherwise the direction turns. Starts at PHARO_PIC_MISS_THRESHOLD going
+	 down; within PHARO_PIC_WINDOW_MIN (2) and PHARO_PIC_WINDOW_MAX (65536). With PHARO_PIC_MISS_STATS,
+	 each step is printed (PICWIN lines). See picWinSearchTick."
+
+	| n |
+	picWinSearch := self cCode: 'getenv("PHARO_PIC_WINDOW_SEARCH") != 0' inSmalltalk: [ false ].
+	"(state of picWinSearchTick, set here too so that the C translation keeps it global)"
+	picWinEpochStart := picWinEpochMisses := picWinPhase := picWinSumA := picWinSumB := 0.
+	picWinMoves := picWinTurns := picWinT0 := 0.
+	picWinEpochLen := 20000.
+	picWinPairs := 2.
+	picWinMargin := 2.
+	picWinMin := 2.
+	picWinMax := 65536.
+	picWinSearch ifFalse: [ ^ 0 ].
+	picWinVerbose := self cCode: 'getenv("PHARO_PIC_MISS_STATS") != 0' inSmalltalk: [ false ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_EPOCH_MS") ? atoi(getenv("PHARO_PIC_WINDOW_EPOCH_MS")) : 0)' inSmalltalk: [ 0 ].
+	n > 0 ifTrue: [ picWinEpochLen := n * 1000 ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_PAIRS") ? atoi(getenv("PHARO_PIC_WINDOW_PAIRS")) : 0)' inSmalltalk: [ 0 ].
+	n > 0 ifTrue: [ picWinPairs := n ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_MARGIN") ? atoi(getenv("PHARO_PIC_WINDOW_MARGIN")) : -1)' inSmalltalk: [ -1 ].
+	(n between: 0 and: 50) ifTrue: [ picWinMargin := n ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_MIN") ? atoi(getenv("PHARO_PIC_WINDOW_MIN")) : 0)' inSmalltalk: [ 0 ].
+	n > 0 ifTrue: [ picWinMin := n ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_MAX") ? atoi(getenv("PHARO_PIC_WINDOW_MAX")) : 0)' inSmalltalk: [ 0 ].
+	n > 0 ifTrue: [ picWinMax := n max: picWinMin ].
+	picWinBase := (picMissThreshold max: picWinMin) min: picWinMax.
+	picMissThreshold := picWinBase.
+	picWinDir := -1.
+	picWinProbe := self picWinNextProbe.
+	^ 0
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> picWinNextProbe [
+	"The window one step from picWinBase in direction picWinDir (turning at a bound)"
+
+	| w |
+	w := picWinDir < 0
+		     ifTrue: [ picWinBase // 2 max: picWinMin ]
+		     ifFalse: [ picWinBase * 2 min: picWinMax ].
+	w = picWinBase ifTrue: [
+		picWinDir := 0 - picWinDir.
+		w := picWinDir < 0
+			     ifTrue: [ picWinBase // 2 max: picWinMin ]
+			     ifFalse: [ picWinBase * 2 min: picWinMax ] ].
+	^ w
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
+Cogit >> picWinSearchTick [
+	"A miss was noted: every 64 misses, end the epoch if it lasted picWinEpochLen; after the epochs
+	 A B A B A, keep or move the window (see initializePICWindowSearchFromEnvironment)"
+
+	<inline: false>
+	| now elapsed rate meanA meanB moved oldProbe |
+	picWinEpochMisses := picWinEpochMisses + 1.
+	(picWinEpochMisses bitAnd: 63) = 0 ifFalse: [ ^ 0 ].
+	now := self picRLNow.
+	picWinEpochStart = 0 ifTrue: [
+		picWinEpochStart := picWinT0 := now.
+		picWinEpochMisses := 0.
+		^ 0 ].
+	elapsed := now - picWinEpochStart.
+	elapsed < picWinEpochLen ifTrue: [ ^ 0 ].
+	rate := picWinEpochMisses * 1000000 // elapsed.
+	(picWinPhase bitAnd: 1) = 0
+		ifTrue: [ picWinSumA := picWinSumA + rate ]
+		ifFalse: [ picWinSumB := picWinSumB + rate ].
+	picWinPhase := picWinPhase + 1.
+	picWinEpochStart := now.
+	picWinEpochMisses := 0.
+	picWinPhase <= (2 * picWinPairs) ifTrue: [
+		picMissThreshold := (picWinPhase bitAnd: 1) = 0
+			                    ifTrue: [ picWinBase ]
+			                    ifFalse: [ picWinProbe ].
+		^ 0 ].
+	meanA := picWinSumA // (picWinPairs + 1).
+	meanB := picWinSumB // picWinPairs.
+	oldProbe := picWinProbe.
+	moved := meanB * 100 < (meanA * (100 - picWinMargin)).
+	moved
+		ifTrue: [
+			picWinBase := picWinProbe.
+			picWinMoves := picWinMoves + 1.
+			picWinTurns := 0 ]
+		ifFalse: [
+			picWinDir := 0 - picWinDir.
+			picWinTurns := picWinTurns + 1 ].
+	picWinProbe := self picWinNextProbe.
+	picWinPhase := picWinSumA := picWinSumB := 0.
+	picMissThreshold := picWinBase.
+	picWinVerbose ifTrue: [
+		coInterpreter
+			print: 'PICWIN ms='; printNum: now - picWinT0 // 1000;
+			print: ' probe='; printNum: oldProbe;
+			print: ' missesPerSecA='; printNum: meanA;
+			print: ' missesPerSecB='; printNum: meanB;
+			print: (moved ifTrue: [ ' moved' ] ifFalse: [ ' turned' ]);
+			print: ' window='; printNum: picWinBase; cr ].
+	^ 0
+]
+
+{ #category : 'in-line cacheing - miss profiling' }
 Cogit >> printPICMissStatsAtExit [
 	"With PHARO_PIC_MISS_STATS set, print at exit (stdout) the miss-profiling counters and the 15 PICs
 	 that missed most, with their selector, number of cases, misses, profiling cycles and replacements"
@@ -13214,6 +13355,9 @@ Cogit >> printPICMissStatsAtExit [
 		print: ' giveUpCycles='; printNum: picMissGiveUpCycles;
 		print: ' giveUpPercent='; printNum: picMissGiveUpPercent;
 		print: ' threshold='; printNum: picMissThreshold;
+		print: ' windowSearch='; printNum: (picWinSearch ifTrue: [ 1 ] ifFalse: [ 0 ]);
+		print: ' searchWindow='; printNum: picWinBase;
+		print: ' searchMoves='; printNum: picWinMoves;
 		print: ' entries='; printNum: picMissTableEntries; cr.
 	picMissTable = 0 ifTrue: [ ^ self ].
 	1 to: 15 do: [ :rank |
