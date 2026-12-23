@@ -12565,7 +12565,9 @@ Cogit >> picCounterBlockSize [
 { #category : 'in-line cacheing - case ordering' }
 Cogit >> picCounterPoolDefaultBlocks [
 	"Number of counter blocks (PICs that can count) between two code compactions:
-	 PHARO_PIC_COUNTER_BLOCKS if set (> 0), otherwise 4096"
+	 PHARO_PIC_COUNTER_BLOCKS if set (> 0), otherwise 65536 (3 MB on the heap with 6 cases). With 4096 the
+	 small windows of the window search used up the pool on CD (48000 counting windows a run): the learner,
+	 its profile action impossible, replaced blindly, millions of times (runs at 300 ms instead of 245)"
 
 	| n |
 	n := self
@@ -12573,7 +12575,7 @@ Cogit >> picCounterPoolDefaultBlocks [
 		     inSmalltalk: [ 0 ].
 	^ n > 0
 		  ifTrue: [ n ]
-		  ifFalse: [ 4096 ]
+		  ifFalse: [ 65536 ]
 ]
 
 { #category : 'in-line cacheing - case ordering' }
@@ -12974,7 +12976,9 @@ Cogit >> notePICMiss: aPIC tag: tag method: methodOrNil sendSite: sendSiteReturn
 		"Frequent misses: count the hits of the cases for the next window misses"
 		self picMissResetEntry: profile.
 		picCounterPoolNext < picCounterPoolBlocks ifFalse: [
+			"No counter block: the profile action cannot be done; forget it (no reward, it did nothing)"
 			picMissStatNoBlock := picMissStatNoBlock + 1.
+			self picMissEntry: profile at: 7 put: 0.
 			^ 0 ].
 		picMissStatProfiles := picMissStatProfiles + 1.
 		self picMissEntry: profile at: 3 put: (self picMissEntry: profile at: 3) + 1.
