@@ -302,6 +302,7 @@ Class {
 		'picWinMoves',
 		'picWinTurns',
 		'picWinMin',
+		'picWinEpochMinMisses',
 		'picWinMax',
 		'picWinT0',
 		'picRLWindowLarge',
@@ -11541,6 +11542,7 @@ Cogit >> setInterpreter: aCoInterpreter [
 	picWinDir := -1.
 	picWinMin := 2.
 	picWinMax := 65536.
+	picWinEpochMinMisses := 1000.
 	picRLWindowLarge := 1024.
 	simulatedTrampolines := Dictionary new.
 	simulatedVariableGetters := Dictionary new.
@@ -13246,10 +13248,13 @@ Cogit >> initializePICWindowSearchFromEnvironment [
 	picWinMargin := 2.
 	picWinMin := 2.
 	picWinMax := 65536.
+	picWinEpochMinMisses := 1000.
 	picWinSearch ifFalse: [ ^ 0 ].
 	picWinVerbose := self cCode: 'getenv("PHARO_PIC_MISS_STATS") != 0' inSmalltalk: [ false ].
 	n := self cCode: '(getenv("PHARO_PIC_WINDOW_EPOCH_MS") ? atoi(getenv("PHARO_PIC_WINDOW_EPOCH_MS")) : 0)' inSmalltalk: [ 0 ].
 	n > 0 ifTrue: [ picWinEpochLen := n * 1000 ].
+	n := self cCode: '(getenv("PHARO_PIC_WINDOW_EPOCH_MIN_MISSES") ? atoi(getenv("PHARO_PIC_WINDOW_EPOCH_MIN_MISSES")) : -1)' inSmalltalk: [ -1 ].
+	n >= 0 ifTrue: [ picWinEpochMinMisses := n ].
 	n := self cCode: '(getenv("PHARO_PIC_WINDOW_PAIRS") ? atoi(getenv("PHARO_PIC_WINDOW_PAIRS")) : 0)' inSmalltalk: [ 0 ].
 	n > 0 ifTrue: [ picWinPairs := n ].
 	n := self cCode: '(getenv("PHARO_PIC_WINDOW_MARGIN") ? atoi(getenv("PHARO_PIC_WINDOW_MARGIN")) : -1)' inSmalltalk: [ -1 ].
@@ -13296,7 +13301,9 @@ Cogit >> picWinSearchTick [
 		picWinEpochMisses := 0.
 		^ 0 ].
 	elapsed := now - picWinEpochStart.
-	elapsed < picWinEpochLen ifTrue: [ ^ 0 ].
+	"An epoch lasts picWinEpochLen and at least picWinEpochMinMisses misses: with few misses the rates
+	 are too noisy to compare (Richards wandered from 32 to 65536 and back)"
+	(elapsed < picWinEpochLen or: [ picWinEpochMisses < picWinEpochMinMisses ]) ifTrue: [ ^ 0 ].
 	rate := picWinEpochMisses * 1000000 // elapsed.
 	(picWinPhase bitAnd: 1) = 0
 		ifTrue: [ picWinSumA := picWinSumA + rate ]
@@ -13677,9 +13684,9 @@ Cogit >> picRLSettle: profile now: now final: final [
 	(final and: [ after < before ]) ifTrue: [ ^ 0 ].
 	"log2(after / before) in 1/256 units, with its fraction (it was floor(log2 after) - floor(log2 before):
 	 a gain of 1.5x scored 0 or 1 depending on where the two times fell)"
-	picRLWindowAction
+	(picRLWindowAction or: [ picWinSearch ])
 		ifTrue: [
-			"The windows before and after differ: compare the time per miss, log2(after / misses after) -
+			"The windows before and after differ (window action, or the search moved it): compare the time per miss, log2(after / misses after) -
 			 log2(before / misses before) (word 1 counts the misses since word 9's time)"
 			reward := (self picRLLog2Fixed: after)
 			          - (self picRLLog2Fixed: ((self picMissEntry: profile at: 1) max: 1))
